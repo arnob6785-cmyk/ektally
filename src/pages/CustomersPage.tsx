@@ -3,12 +3,14 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
   CalendarCheck,
+  Check,
   CheckCircle2,
   Clock,
   Download,
   Edit3,
   FileText,
   FilterX,
+  Globe,
   Maximize2,
   Minimize2,
   PackageCheck,
@@ -17,39 +19,63 @@ import {
   RotateCcw,
   Search,
   Send,
+  ShieldAlert,
   Trash2,
   Truck,
   Upload,
   Users,
+  X,
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { useLanguage } from '../context/LanguageContext';
 import { useMode } from '../context/ModeContext';
-import { useCustomers, usePathaoParcels, useProducts, useSettings } from '../hooks/useBusinessData';
-import { dbService } from '../lib/api/db';
 import {
+  useCourierIntegrations,
+  useCustomers,
+  usePathaoParcels,
+  useProducts,
+  useSettings,
+} from '../hooks/useBusinessData';
+import {
+  dbService,
+  PathaoServerStatus,
+  PathaoStoreOption,
+} from '../lib/api/db';
+import { evaluatePhoneCourierGate } from '../lib/businessCalc';
+import { pathaoParcelSchema } from '../lib/validators/schemas';
+import {
+  COURIER_PROVIDER_LABELS,
   CUSTOMER_ORDER_STATUSES,
   exportCustomersCourierCsv,
   exportCustomersOrdersCsv,
+  formatCustomerOrderItemsSummary,
   formatCustomerOrderStatusLabel,
   formatMoney,
-  getCustomerNetProductRevenue,
+  generateSafeId,
   getCustomerOrderItems,
   getCustomerOrderTotals,
   getCustomerPaidProductRevenue,
   getCustomerProductCount,
   getTodayDhakaDate,
   isCustomerPaidStatus,
+  isCustomerReturnedStatus,
   normalizeCustomerOrderStatus,
   resolveCustomerPayment,
+  toLocalBdPhone11,
 } from '../lib/utils';
-import { Customer, CustomerOrderStatus, PathaoParcel } from '../types';
+import {
+  CourierProvider,
+  Customer,
+  CustomerOrderStatus,
+  PathaoParcel,
+  PhoneFraudCheckResult,
+} from '../types';
 import { DashboardShell } from '../components/layout/DashboardShell';
 import { CustomerCsvImportModal } from '../components/customers/CustomerCsvImportModal';
 import { CustomerModal } from '../components/customers/CustomerModal';
 import { PathaoDispatchModal } from '../components/pathao/PathaoDispatchModal';
-import { Button, Card } from '../components/ui';
+import { Button, Card, Modal } from '../components/ui';
 
 function getOrderStatusSelectStyle(status: CustomerOrderStatus | string): string {
   switch (normalizeCustomerOrderStatus(status)) {
@@ -82,6 +108,7 @@ export const CustomersPage: React.FC = () => {
   const { parcels } = usePathaoParcels(user, Boolean(user));
   const { products } = useProducts(user, Boolean(user));
   const { settings } = useSettings(user, Boolean(user));
+  const { integrations } = useCourierIntegrations(user, Boolean(user));
   const navigate = useNavigate();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -95,6 +122,21 @@ export const CustomersPage: React.FC = () => {
   >('serial_asc');
   const [dateFrom, setDateFrom] = useState<string>('');
   const [dateTo, setDateTo] = useState<string>('');
+  const [approvalFilter, setApprovalFilter] = useState<'all' | 'pending_approval'>('all');
+
+  const [fraudThresholdInput, setFraudThresholdInput] = useState<string>('50');
+  const [savingThreshold, setSavingThreshold] = useState(false);
+  const [checkingFraudId, setCheckingFraudId] = useState<string | null>(null);
+  const [fraudWarningModal, setFraudWarningModal] = useState<{
+    customer: Customer;
+    check: PhoneFraudCheckResult;
+  } | null>(null);
+  const [returnPromptModal, setReturnPromptModal] = useState<{
+    customer: Customer;
+    nextStatus: CustomerOrderStatus;
+    reason: string;
+  } | null>(null);
+  const [approvingId, setApprovingId] = useState<string | null>(null);
 
   const [updatingStatusId, setUpdatingStatusId] = useState<string | null>(null);
   const [updatingPaymentId, setUpdatingPaymentId] = useState<string | null>(null);
@@ -105,13 +147,36 @@ export const CustomersPage: React.FC = () => {
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
   const [pathaoModalOpen, setPathaoModalOpen] = useState(false);
   const [pathaoCustomer, setPathaoCustomer] = useState<Customer | null>(null);
+  const [batchPathaoOpen, setBatchPathaoOpen] = useState(false);
+  const [batchIntegrationId, setBatchIntegrationId] = useState('');
+  const [batchServerStatus, setBatchServerStatus] = useState<PathaoServerStatus | null>(null);
+  const [batchStores, setBatchStores] = useState<PathaoStoreOption[]>([]);
+  const [batchStoreId, setBatchStoreId] = useState('0');
+  const [batchPhoneChecks, setBatchPhoneChecks] = useState<Record<string, PhoneFraudCheckResult>>({});
+  const [batchChecksLoading, setBatchChecksLoading] = useState(false);
+  const [batchFraudApprovedIds, setBatchFraudApprovedIds] = useState<Set<string>>(new Set());
+  const [batchSubmitting, setBatchSubmitting] = useState<'api' | 'queued' | null>(null);
+  const [batchError, setBatchError] = useState<string | null>(null);
   const [pathaoNotice, setPathaoNotice] = useState<string | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [isPcFullScreen, setIsPcFullScreen] = useState(true);
+
+  useEffect(() => {
+    if (settings?.fraudThresholdPercent !== undefined) {
+      setFraudThresholdInput(String(settings.fraudThresholdPercent));
+    }
+  }, [settings?.fraudThresholdPercent]);
+
+  const activeFraudThreshold = Math.max(
+    1,
+    Math.min(100, Number(fraudThresholdInput) || settings?.fraudThresholdPercent || 50)
+  );
 
   const businessName = activeBusiness?.name || settings?.businessName || 'EkTally';
 
@@ -262,6 +327,11 @@ export const CustomersPage: React.FC = () => {
     return Math.min(20, Math.max(6, highest));
   }, [businessCustomers]);
 
+  const pendingApprovalCount = useMemo(
+    () => businessCustomers.filter((c) => c.approvalStatus === 'pending_approval').length,
+    [businessCustomers]
+  );
+
   const filteredCustomers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const qSerial = q.replace(/^#/, '').trim();
@@ -271,6 +341,9 @@ export const CustomersPage: React.FC = () => {
     const colorKey = colorFilter === 'all' ? '' : colorFilter.trim().toLowerCase();
 
     const matched = businessCustomers.filter((c) => {
+      if (approvalFilter === 'pending_approval' && c.approvalStatus !== 'pending_approval') {
+        return false;
+      }
       const currentStatus = normalizeCustomerOrderStatus(c.orderStatus);
       if (statusFilter !== 'all' && currentStatus !== statusFilter) {
         return false;
@@ -344,6 +417,8 @@ export const CustomersPage: React.FC = () => {
         (c.productSize || '').toLowerCase().includes(q) ||
         matchesProductItems ||
         (c.orderDetails || '').toLowerCase().includes(q) ||
+        (c.returnReason || '').toLowerCase().includes(q) ||
+        (c.externalOrderId || '').toLowerCase().includes(q) ||
         (c.notes || '').toLowerCase().includes(q)
       );
     });
@@ -371,6 +446,7 @@ export const CustomersPage: React.FC = () => {
     businessCustomers,
     searchQuery,
     statusFilter,
+    approvalFilter,
     productFilter,
     sizeFilter,
     colorFilter,
@@ -412,8 +488,14 @@ export const CustomersPage: React.FC = () => {
         matchedSubtotal += q * up;
       }
 
-      if (itemFiltersActive && totals.items.length > 1 && totals.productSubtotal > 0) {
-        netRevenue += Math.round((orderPaidRev * (matchedSubtotal / totals.productSubtotal)) * 100) / 100;
+      if (itemFiltersActive && totals.items.length > 1) {
+        const ratio =
+          totals.productSubtotal > 0
+            ? matchedSubtotal / totals.productSubtotal
+            : totals.totalQuantity > 0
+            ? matchedQty / totals.totalQuantity
+            : 0;
+        netRevenue += Math.round(orderPaidRev * ratio * 100) / 100;
       } else {
         netRevenue += orderPaidRev;
       }
@@ -433,6 +515,7 @@ export const CustomersPage: React.FC = () => {
   const hasActiveFilters =
     Boolean(searchQuery.trim()) ||
     statusFilter !== 'all' ||
+    approvalFilter !== 'all' ||
     productFilter !== 'all' ||
     sizeFilter !== 'all' ||
     colorFilter !== 'all' ||
@@ -444,6 +527,7 @@ export const CustomersPage: React.FC = () => {
   const resetAllFilters = () => {
     setSearchQuery('');
     setStatusFilter('all');
+    setApprovalFilter('all');
     setProductFilter('all');
     setSizeFilter('all');
     setColorFilter('all');
@@ -453,13 +537,72 @@ export const CustomersPage: React.FC = () => {
     setDateTo('');
   };
 
-  const handleQuickStatusChange = async (
+  const handleSaveThreshold = async () => {
+    if (!user) return;
+    const pct = Math.max(1, Math.min(100, Math.round(Number(fraudThresholdInput) || 50)));
+    setFraudThresholdInput(String(pct));
+    setSavingThreshold(true);
+    setActionError(null);
+    try {
+      await dbService.updateFraudThreshold(user, pct);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to save threshold.');
+    } finally {
+      setSavingThreshold(false);
+    }
+  };
+
+  const initiatePathaoDispatch = async (customer: Customer) => {
+    if (!user) return;
+    setActionError(null);
+    setCheckingFraudId(customer.id);
+    try {
+      const check = await dbService.checkCourierPhoneScore(
+        customer.phone,
+        activeBusiness?.id || customer.businessId
+      );
+      const gate = evaluatePhoneCourierGate(
+        check.successRate,
+        check.hasHistory,
+        activeFraudThreshold
+      );
+      if (gate.shouldWarn) {
+        setFraudWarningModal({ customer, check });
+      } else {
+        setPathaoCustomer(customer);
+        setPathaoModalOpen(true);
+      }
+    } catch {
+      // Fall back to opening modal if check fails
+      setPathaoCustomer(customer);
+      setPathaoModalOpen(true);
+    } finally {
+      setCheckingFraudId((prev) => (prev === customer.id ? null : prev));
+    }
+  };
+
+  const handleApproveWebsiteOrder = async (
     customer: Customer,
-    nextStatus: CustomerOrderStatus
+    approvalStatus: 'approved' | 'rejected'
   ) => {
-    const currentNorm = normalizeCustomerOrderStatus(customer.orderStatus);
-    const nextNorm = normalizeCustomerOrderStatus(nextStatus);
-    if (!user || currentNorm === nextNorm) return;
+    if (!user) return;
+    setActionError(null);
+    setApprovingId(customer.id);
+    try {
+      await dbService.approveWebsiteOrder(user, customer, approvalStatus);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to update website approval.');
+    } finally {
+      setApprovingId((prev) => (prev === customer.id ? null : prev));
+    }
+  };
+
+  const executeStatusChange = async (
+    customer: Customer,
+    nextNorm: CustomerOrderStatus,
+    returnReason?: string
+  ) => {
+    if (!user) return;
     setActionError(null);
     setUpdatingStatusId(customer.id);
     try {
@@ -467,13 +610,32 @@ export const CustomersPage: React.FC = () => {
         user,
         customer,
         nextNorm,
-        nextNorm === 'booked' ? customer.bookedDate || getTodayDhakaDate() : undefined
+        nextNorm === 'booked' ? customer.bookedDate || getTodayDhakaDate() : undefined,
+        returnReason
       );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to update order status.');
     } finally {
       setUpdatingStatusId((prev) => (prev === customer.id ? null : prev));
     }
+  };
+
+  const handleQuickStatusChange = async (
+    customer: Customer,
+    nextStatus: CustomerOrderStatus
+  ) => {
+    const currentNorm = normalizeCustomerOrderStatus(customer.orderStatus);
+    const nextNorm = normalizeCustomerOrderStatus(nextStatus);
+    if (!user || currentNorm === nextNorm) return;
+    if (isCustomerReturnedStatus(nextNorm)) {
+      setReturnPromptModal({
+        customer,
+        nextStatus: nextNorm,
+        reason: customer.returnReason || '',
+      });
+      return;
+    }
+    await executeStatusChange(customer, nextNorm);
   };
 
   const handleQuickBookedDateChange = async (customer: Customer, nextDate: string) => {
@@ -549,6 +711,71 @@ export const CustomersPage: React.FC = () => {
     }
   };
 
+  const activeCourierIntegrations = useMemo(
+    () =>
+      integrations.filter(
+        (i) => i.isActive && (!i.businessId || matchesBusiness(i.businessId))
+      ),
+    [integrations, matchesBusiness]
+  );
+
+  const selectedBatchIntegration = useMemo(
+    () => activeCourierIntegrations.find((i) => i.id === batchIntegrationId) || null,
+    [activeCourierIntegrations, batchIntegrationId]
+  );
+
+  const batchProvider: CourierProvider = selectedBatchIntegration?.provider || 'pathao';
+
+  useEffect(() => {
+    if (!batchPathaoOpen || !user) return;
+    let active = true;
+    setBatchStores([]);
+    if (batchProvider !== 'pathao') {
+      setBatchServerStatus(null);
+      return;
+    }
+    const ctx = {
+      userId: user.uid,
+      userEmail: user.email,
+      businessId: activeBusiness?.id || '',
+      integrationId: batchIntegrationId || undefined,
+    };
+    dbService
+      .fetchPathaoServerStatus(ctx)
+      .then(async (status) => {
+        if (!active) return;
+        setBatchServerStatus(status);
+        if (status.defaultStoreId) setBatchStoreId(String(status.defaultStoreId));
+        if (status.configured) {
+          const list = await dbService.fetchPathaoStores(ctx).catch(() => []);
+          if (!active) return;
+          setBatchStores(list);
+          if (list.length > 0) {
+            const pref =
+              list.find(
+                (s) => s.store_id === (selectedBatchIntegration?.storeId || status.defaultStoreId)
+              ) ||
+              list.find((s) => s.is_default_store) ||
+              list[0];
+            if (pref) setBatchStoreId(String(pref.store_id));
+          }
+        }
+      })
+      .catch(() => {
+        if (active) setBatchServerStatus(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    batchPathaoOpen,
+    batchProvider,
+    batchIntegrationId,
+    activeBusiness?.id,
+    selectedBatchIntegration?.storeId,
+    user,
+  ]);
+
   const metrics = useMemo(() => {
     let totalOrders = 0;
     let totalSpent = 0;
@@ -581,6 +808,8 @@ export const CustomersPage: React.FC = () => {
   useEffect(() => {
     setSelectedIds(new Set());
     setConfirmDeleteId(null);
+    setConfirmBulkDelete(false);
+    setBatchPathaoOpen(false);
     setPayDueId(null);
     setPayDueInput('');
     setEditingCustomer(null);
@@ -593,10 +822,197 @@ export const CustomersPage: React.FC = () => {
     [businessCustomers, selectedIds]
   );
 
+  const handleBulkDeleteCustomers = async () => {
+    if (!user || selectedCustomers.length === 0) return;
+    setActionError(null);
+    setBulkDeleting(true);
+    let deletedCount = 0;
+    try {
+      for (const cust of selectedCustomers) {
+        await dbService.deleteCustomer(user, cust);
+        deletedCount += 1;
+      }
+      setSelectedIds(new Set());
+      setConfirmBulkDelete(false);
+      setImportNotice(`Deleted ${deletedCount} selected order${deletedCount === 1 ? '' : 's'}.`);
+    } catch (err) {
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : `Deleted ${deletedCount} order(s), then encountered an error.`
+      );
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
+  const openSelectedPathaoDispatch = async () => {
+    if (selectedCustomers.length === 0) return;
+    if (selectedCustomers.length === 1) {
+      await initiatePathaoDispatch(selectedCustomers[0]);
+      return;
+    }
+    const preferred =
+      activeCourierIntegrations.find((i) => i.isDefault) ||
+      activeCourierIntegrations[0] ||
+      null;
+    setBatchIntegrationId(preferred?.id || '');
+    setBatchStoreId(String(preferred?.storeId || 0));
+    setBatchError(null);
+    setBatchFraudApprovedIds(new Set());
+    setBatchPhoneChecks({});
+    setBatchPathaoOpen(true);
+    setBatchChecksLoading(true);
+    try {
+      const entries = await Promise.all(
+        selectedCustomers.map(async (c) => {
+          try {
+            const check = await dbService.checkCourierPhoneScore(
+              c.phone,
+              activeBusiness?.id || c.businessId
+            );
+            return [c.id, check] as const;
+          } catch {
+            return null;
+          }
+        })
+      );
+      const nextChecks: Record<string, PhoneFraudCheckResult> = {};
+      for (const entry of entries) {
+        if (entry) nextChecks[entry[0]] = entry[1];
+      }
+      setBatchPhoneChecks(nextChecks);
+    } finally {
+      setBatchChecksLoading(false);
+    }
+  };
+
+  const handleRunBatchDispatch = async (dispatchMode: 'api' | 'queued') => {
+    if (!user || selectedCustomers.length === 0) return;
+    setBatchError(null);
+    const numericStoreId = Number(batchStoreId) || 0;
+    if (
+      dispatchMode === 'api' &&
+      batchProvider === 'pathao' &&
+      numericStoreId <= 0 &&
+      !batchServerStatus?.defaultStoreId
+    ) {
+      setBatchError('Select a Pathao Pickup Store before sending live.');
+      return;
+    }
+
+    const approvedTargets = selectedCustomers.filter((c) => {
+      if (dispatchMode === 'queued') return true;
+      const check = batchPhoneChecks[c.id];
+      if (!check) return true;
+      const gate = evaluatePhoneCourierGate(
+        check.successRate,
+        check.hasHistory,
+        activeFraudThreshold
+      );
+      return !gate.shouldWarn || batchFraudApprovedIds.has(c.id);
+    });
+
+    if (approvedTargets.length === 0) {
+      setBatchError(
+        'All selected customers are below the delivery ratio gate. Approve at least one after contacting buyer or use Save to Queue.'
+      );
+      return;
+    }
+
+    setBatchSubmitting(dispatchMode);
+    let sentCount = 0;
+    let failCount = 0;
+    let firstErrorMsg = '';
+    const storeName =
+      batchStores.find((s) => s.store_id === numericStoreId)?.store_name ||
+      selectedBatchIntegration?.storeName ||
+      '';
+
+    for (const c of approvedTargets) {
+      const totals = getCustomerOrderTotals(c);
+      const qty = Math.max(1, Math.round(totals.totalQuantity || c.quantity || 1));
+      const cod =
+        totals.orderTotal > 0
+          ? Math.max(0, Math.round(totals.orderTotal - Math.max(0, Number(c.paidAmount) || 0)))
+          : Math.round(c.totalSpent || 0);
+      const composedAddress = [
+        c.address?.trim(),
+        c.area?.trim(),
+        c.zone?.trim(),
+        c.district?.trim(),
+      ]
+        .filter(Boolean)
+        .join(', ');
+
+      const parsed = pathaoParcelSchema.safeParse({
+        customerId: c.id,
+        courierProvider: batchProvider,
+        courierIntegrationId: batchIntegrationId,
+        merchantOrderId: (c.merchantOrderId?.trim() || generateSafeId('ORD')).slice(0, 28),
+        storeId: numericStoreId,
+        storeName,
+        cityId: 0,
+        zoneId: 0,
+        areaId: 0,
+        recipientName: c.name || 'Customer',
+        recipientPhone: toLocalBdPhone11(c.phone || ''),
+        recipientAddress: composedAddress || c.district || 'Bangladesh',
+        recipientDistrict: c.district || 'Dhaka',
+        deliveryType: 48,
+        itemType: c.itemType === 'document' ? 1 : 2,
+        itemQuantity: qty,
+        itemWeight: c.itemWeight && c.itemWeight > 0 ? c.itemWeight : 0.5,
+        amountToCollect: Math.max(0, cod),
+        itemDescription: formatCustomerOrderItemsSummary(c).slice(0, 300),
+        specialInstruction: (c.notes || '').slice(0, 300),
+      });
+
+      if (!parsed.success) {
+        failCount += 1;
+        if (!firstErrorMsg) {
+          firstErrorMsg = `${c.name}: ${parsed.error.issues[0]?.message || 'Invalid address/phone'}`;
+        }
+        continue;
+      }
+
+      try {
+        await dbService.dispatchPathaoParcel(user, parsed.data, {
+          businessId: activeBusiness?.id || c.businessId,
+          mode: dispatchMode,
+          courierIntegrationId: batchIntegrationId,
+          courierProvider: batchProvider,
+        });
+        sentCount += 1;
+      } catch (err) {
+        failCount += 1;
+        if (!firstErrorMsg) {
+          firstErrorMsg = `${c.name}: ${err instanceof Error ? err.message : 'Failed'}`;
+        }
+      }
+    }
+
+    setBatchSubmitting(null);
+    if (sentCount > 0) {
+      setBatchPathaoOpen(false);
+      setSelectedIds(new Set());
+      setPathaoNotice(
+        `${dispatchMode === 'api' ? 'Dispatched' : 'Queued'} ${sentCount} order${
+          sentCount === 1 ? '' : 's'
+        } via ${COURIER_PROVIDER_LABELS[batchProvider]}${
+          failCount > 0 ? ` (${failCount} failed: ${firstErrorMsg})` : '.'
+        }`
+      );
+    } else {
+      setBatchError(firstErrorMsg || 'Unable to dispatch selected orders.');
+    }
+  };
+
   const allFilteredSelected =
     filteredCustomers.length > 0 && filteredCustomers.every((c) => selectedIds.has(c.id));
 
   const toggleSelectOne = (id: string) => {
+    setConfirmBulkDelete(false);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -606,6 +1022,7 @@ export const CustomersPage: React.FC = () => {
   };
 
   const toggleSelectAllFiltered = () => {
+    setConfirmBulkDelete(false);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (allFilteredSelected) {
@@ -731,20 +1148,63 @@ export const CustomersPage: React.FC = () => {
             )}
           </Button>
           {selectedCustomers.length > 0 && (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              className="flex-1 sm:flex-none min-h-[40px] md:min-h-0"
-              onClick={() =>
-                exportCustomersOrdersCsv(selectedCustomers, latestParcelByCustomer, serialById)
-              }
-            >
-              <Download className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80] shrink-0" />
-              <span>
-                {t.customers.exportSelectedCsv} ({selectedCustomers.length})
-              </span>
-            </Button>
+            <>
+              <Button
+                type="button"
+                size="sm"
+                className="flex-1 sm:flex-none min-h-[40px] md:min-h-0"
+                disabled={checkingFraudId !== null}
+                onClick={() => void openSelectedPathaoDispatch()}
+              >
+                <Truck className="w-3.5 h-3.5 shrink-0" />
+                <span>Send to Pathao ({selectedCustomers.length})</span>
+              </Button>
+              {confirmBulkDelete ? (
+                <div className="inline-flex items-center gap-1.5 px-2.5 min-h-[36px] rounded-lg bg-red-50 dark:bg-red-500/10 border border-red-300 dark:border-red-500/40 text-xs">
+                  <button
+                    type="button"
+                    disabled={bulkDeleting}
+                    onClick={() => void handleBulkDeleteCustomers()}
+                    className="font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    {bulkDeleting ? 'Deleting...' : `Confirm Delete (${selectedCustomers.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkDeleting}
+                    onClick={() => setConfirmBulkDelete(false)}
+                    className="text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+                  >
+                    {t.common.no}
+                  </button>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  className="flex-1 sm:flex-none min-h-[40px] md:min-h-0 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/10"
+                  onClick={() => setConfirmBulkDelete(true)}
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Delete ({selectedCustomers.length})</span>
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                className="flex-1 sm:flex-none min-h-[40px] md:min-h-0"
+                onClick={() =>
+                  exportCustomersOrdersCsv(selectedCustomers, latestParcelByCustomer, serialById)
+                }
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80] shrink-0" />
+                <span>
+                  {t.customers.exportSelectedCsv} ({selectedCustomers.length})
+                </span>
+              </Button>
+            </>
           )}
           <Button
             type="button"
@@ -868,9 +1328,16 @@ export const CustomersPage: React.FC = () => {
             </p>
           </Card>
           <Card className="p-3.5 sm:p-5 min-w-0">
-            <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400 truncate">{t.customers.lifetimeValue}</p>
-            <p className="text-lg sm:text-2xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-[#4ade80] mt-1.5 sm:mt-2 break-words">
-              {formatMoney(metrics.totalSpent, 'BDT')}
+            <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400 truncate">Collected Amount</p>
+            <p
+              className={`text-lg sm:text-2xl font-semibold font-mono tabular-nums mt-1.5 sm:mt-2 break-words ${
+                metrics.totalSpent < 0
+                  ? 'text-red-600 dark:text-red-400'
+                  : 'text-emerald-700 dark:text-[#4ade80]'
+              }`}
+            >
+              {metrics.totalSpent < 0 ? '-' : ''}
+              {formatMoney(Math.abs(metrics.totalSpent), 'BDT')}
             </p>
             <p className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-1 truncate">
               {t.customers.deliveryExcludedNote}
@@ -950,6 +1417,57 @@ export const CustomersPage: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2.5">
+              {/* Editable Phone Fraud Threshold % */}
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a]">
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                <label
+                  htmlFor="fraud-threshold-input"
+                  className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400 whitespace-nowrap"
+                >
+                  Courier Gate ≥
+                </label>
+                <input
+                  id="fraud-threshold-input"
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={fraudThresholdInput}
+                  onChange={(e) => setFraudThresholdInput(e.target.value)}
+                  onBlur={() => void handleSaveThreshold()}
+                  className="w-12 px-1.5 py-0.5 text-xs font-mono tabular-nums text-center bg-white dark:bg-[#121214] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded focus:outline-none focus:border-[#22c55e]"
+                />
+                <span className="text-[11px] font-mono text-zinc-500">%</span>
+                {String(settings?.fraudThresholdPercent ?? 50) !== fraudThresholdInput && (
+                  <button
+                    type="button"
+                    disabled={savingThreshold}
+                    onClick={() => void handleSaveThreshold()}
+                    className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#22c55e] text-zinc-950 cursor-pointer"
+                  >
+                    {savingThreshold ? '...' : 'Save'}
+                  </button>
+                )}
+              </div>
+
+              {pendingApprovalCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setApprovalFilter((prev) =>
+                      prev === 'pending_approval' ? 'all' : 'pending_approval'
+                    )
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                    approvalFilter === 'pending_approval'
+                      ? 'bg-amber-500 text-zinc-950 border-amber-500 font-semibold'
+                      : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>Website Pending ({pendingApprovalCount})</span>
+                </button>
+              )}
+
               {hasActiveFilters && (
                 <button
                   type="button"
@@ -1153,8 +1671,15 @@ export const CustomersPage: React.FC = () => {
               </span>
               <span className="text-zinc-600 dark:text-zinc-400">
                 {t.customers.filteredRevenueLabel}:{' '}
-                <strong className="text-emerald-700 dark:text-[#4ade80]">
-                  {formatMoney(filteredAnalytics.netRevenue, 'BDT')}
+                <strong
+                  className={
+                    filteredAnalytics.netRevenue < 0
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-emerald-700 dark:text-[#4ade80]'
+                  }
+                >
+                  {filteredAnalytics.netRevenue < 0 ? '-' : ''}
+                  {formatMoney(Math.abs(filteredAnalytics.netRevenue), 'BDT')}
                 </strong>
               </span>
             </div>
@@ -1168,24 +1693,71 @@ export const CustomersPage: React.FC = () => {
               <span className="font-medium text-emerald-700 dark:text-[#4ade80] font-mono tabular-nums">
                 {selectedCustomers.length} {t.customers.selectedCountWord}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
+                  size="sm"
+                  disabled={checkingFraudId !== null}
+                  onClick={() => void openSelectedPathaoDispatch()}
+                >
+                  <Truck className="w-3.5 h-3.5" />
+                  <span>Send to Pathao ({selectedCustomers.length})</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
                   size="sm"
                   onClick={() =>
                     exportCustomersOrdersCsv(selectedCustomers, latestParcelByCustomer, serialById)
                   }
                 >
-                  <Download className="w-3.5 h-3.5" />
+                  <Download className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
                   <span>
                     {t.customers.exportSelectedCsv} ({selectedCustomers.length})
                   </span>
                 </Button>
+                {confirmBulkDelete ? (
+                  <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-red-50 dark:bg-red-500/15 border border-red-300 dark:border-red-500/40">
+                    <span className="font-medium text-red-700 dark:text-red-300">
+                      Delete {selectedCustomers.length}?
+                    </span>
+                    <button
+                      type="button"
+                      disabled={bulkDeleting}
+                      onClick={() => void handleBulkDeleteCustomers()}
+                      className="font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer disabled:opacity-50"
+                    >
+                      {bulkDeleting ? 'Deleting...' : t.common.delete}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={bulkDeleting}
+                      onClick={() => setConfirmBulkDelete(false)}
+                      className="text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+                    >
+                      {t.common.no}
+                    </button>
+                  </div>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/10"
+                    onClick={() => setConfirmBulkDelete(true)}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete Selected ({selectedCustomers.length})</span>
+                  </Button>
+                )}
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={() => setSelectedIds(new Set())}
+                  onClick={() => {
+                    setSelectedIds(new Set());
+                    setConfirmBulkDelete(false);
+                  }}
                 >
                   {t.customers.clearSelection}
                 </Button>
@@ -1244,7 +1816,7 @@ export const CustomersPage: React.FC = () => {
                   const orderItems = orderTotals.items;
                   const deliveryCharge = orderTotals.deliveryCharge;
                   const orderTotal = orderTotals.orderTotal;
-                  const netProductRev = getCustomerNetProductRevenue(c);
+                  const netProductRev = getCustomerPaidProductRevenue(c);
                   const currentStatus = normalizeCustomerOrderStatus(c.orderStatus);
                   const hasOrderMeta = Boolean(
                     orderTotals.hasItems ||
@@ -1300,7 +1872,19 @@ export const CustomersPage: React.FC = () => {
 
                       <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
                         <div className="min-w-0 flex-1">
-                          <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 break-words">{c.name}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 break-words">{c.name}</p>
+                            {c.source === 'website' && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300">
+                                Website
+                              </span>
+                            )}
+                            {c.approvalStatus === 'pending_approval' && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300">
+                                Needs Approval
+                              </span>
+                            )}
+                          </div>
                           {c.email && (
                             <p className="text-xs text-zinc-500 dark:text-zinc-400 break-all mt-0.5">{c.email}</p>
                           )}
@@ -1388,6 +1972,11 @@ export const CustomersPage: React.FC = () => {
                               {c.orderDetails}
                             </p>
                           )}
+                          {c.returnReason && (
+                            <p className="text-[11px] text-red-600 dark:text-red-300 leading-relaxed pt-0.5 break-words">
+                              Return reason: {c.returnReason}
+                            </p>
+                          )}
                         </div>
                       )}
 
@@ -1401,10 +1990,17 @@ export const CustomersPage: React.FC = () => {
                           </div>
                           <div className="text-right min-w-0">
                             <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">
-                              {t.customers.totalSpent}
+                              Collected Amount
                             </span>
-                            <span className="font-mono tabular-nums text-emerald-700 dark:text-[#4ade80] font-semibold break-words">
-                              {formatMoney(netProductRev, 'BDT')}
+                            <span
+                              className={`font-mono tabular-nums font-semibold break-words ${
+                                netProductRev < 0
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-emerald-700 dark:text-[#4ade80]'
+                              }`}
+                            >
+                              {netProductRev < 0 ? '-' : ''}
+                              {formatMoney(Math.abs(netProductRev), 'BDT')}
                             </span>
                           </div>
                         </div>
@@ -1546,19 +2142,44 @@ export const CustomersPage: React.FC = () => {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {c.approvalStatus === 'pending_approval' && (
+                          <>
+                            <Button
+                              type="button"
+                              size="sm"
+                              className="flex-1 min-w-[95px] min-h-[40px]"
+                              disabled={approvingId === c.id}
+                              onClick={() => void handleApproveWebsiteOrder(c, 'approved')}
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Approve</span>
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              className="min-h-[40px] text-red-600 dark:text-red-400"
+                              disabled={approvingId === c.id}
+                              onClick={() => void handleApproveWebsiteOrder(c, 'rejected')}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>Reject</span>
+                            </Button>
+                          </>
+                        )}
                         <Button
                           type="button"
                           variant="secondary"
                           size="sm"
                           className="flex-1 min-w-[120px] min-h-[40px] overflow-hidden"
-                          onClick={() => {
-                            setPathaoCustomer(c);
-                            setPathaoModalOpen(true);
-                          }}
+                          disabled={checkingFraudId === c.id}
+                          onClick={() => void initiatePathaoDispatch(c)}
                         >
                           <Truck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80] shrink-0" />
                           <span className="truncate">
-                            {latestParcelByCustomer[c.id]?.consignmentId
+                            {checkingFraudId === c.id
+                              ? 'Checking...'
+                              : latestParcelByCustomer[c.id]?.consignmentId
                               ? latestParcelByCustomer[c.id].consignmentId
                               : t.customers.sendToPathaoBtn}
                           </span>
@@ -1568,7 +2189,11 @@ export const CustomersPage: React.FC = () => {
                           variant="secondary"
                           size="sm"
                           className="flex-1 min-w-[100px] min-h-[40px]"
-                          onClick={() => navigate('/receipts', { state: { customer: c } })}
+                          onClick={() =>
+                            navigate('/receipts', {
+                              state: { customer: c, parcel: latestParcelByCustomer[c.id] || null },
+                            })
+                          }
                         >
                           <FileText className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80] shrink-0" />
                           <span className="truncate">{t.customers.receiptBtn}</span>
@@ -1643,7 +2268,7 @@ export const CustomersPage: React.FC = () => {
                       <th className="py-3 px-3">{t.customers.orderStatusLabel}</th>
                       <th className="py-3 px-3">{t.customers.paymentCol}</th>
                       <th className="py-3 px-3 text-right whitespace-nowrap">
-                        {t.customers.orders} / {t.customers.totalSpent}
+                        {t.customers.orders} / Collected Amount
                       </th>
                       <th className="py-3 pl-3 pr-4 text-right whitespace-nowrap">{t.common.actions}</th>
                     </tr>
@@ -1656,7 +2281,7 @@ export const CustomersPage: React.FC = () => {
                       const orderItems = orderTotals.items;
                       const deliveryCharge = orderTotals.deliveryCharge;
                       const orderTotal = orderTotals.orderTotal;
-                      const netProductRev = getCustomerNetProductRevenue(c);
+                      const netProductRev = getCustomerPaidProductRevenue(c);
                       const currentStatus = normalizeCustomerOrderStatus(c.orderStatus);
                       const isSelected = selectedIds.has(c.id);
                       const payment = resolveCustomerPayment(c);
@@ -1691,7 +2316,19 @@ export const CustomersPage: React.FC = () => {
                             )}
                           </td>
                           <td className="py-3 px-3 min-w-[160px] max-w-[220px]">
-                            <p className="font-medium text-zinc-900 dark:text-zinc-100 break-words">{c.name}</p>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="font-medium text-zinc-900 dark:text-zinc-100 break-words">{c.name}</p>
+                              {c.source === 'website' && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300">
+                                  Website
+                                </span>
+                              )}
+                              {c.approvalStatus === 'pending_approval' && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300">
+                                  Needs Approval
+                                </span>
+                              )}
+                            </div>
                             <p className="font-mono tabular-nums text-xs text-emerald-600 dark:text-[#4ade80] mt-0.5">
                               {c.phone}
                             </p>
@@ -1758,6 +2395,11 @@ export const CustomersPage: React.FC = () => {
                               {c.orderDetails && (
                                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-2 break-words">
                                   {c.orderDetails}
+                                </p>
+                              )}
+                              {c.returnReason && (
+                                <p className="text-[11px] text-red-600 dark:text-red-300 break-words">
+                                  Return reason: {c.returnReason}
                                 </p>
                               )}
                             </div>
@@ -1890,8 +2532,15 @@ export const CustomersPage: React.FC = () => {
                             </div>
                           </td>
                           <td className="py-3 px-3 text-right whitespace-nowrap">
-                            <p className="font-mono tabular-nums font-semibold text-emerald-700 dark:text-[#4ade80]">
-                              {formatMoney(netProductRev, 'BDT')}
+                            <p
+                              className={`font-mono tabular-nums font-semibold ${
+                                netProductRev < 0
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-emerald-700 dark:text-[#4ade80]'
+                              }`}
+                            >
+                              {netProductRev < 0 ? '-' : ''}
+                              {formatMoney(Math.abs(netProductRev), 'BDT')}
                             </p>
                             <p className="font-mono tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
                               {c.totalOrders || 0} {t.dashboard.ordersWord}
@@ -1899,14 +2548,32 @@ export const CustomersPage: React.FC = () => {
                           </td>
                           <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
+                              {c.approvalStatus === 'pending_approval' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={approvingId === c.id}
+                                    onClick={() => void handleApproveWebsiteOrder(c, 'approved')}
+                                    className="px-2 py-1 text-xs font-semibold rounded-md bg-[#22c55e] text-zinc-950 cursor-pointer"
+                                  >
+                                    Approve
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={approvingId === c.id}
+                                    onClick={() => void handleApproveWebsiteOrder(c, 'rejected')}
+                                    className="px-2 py-1 text-xs font-medium rounded-md border border-red-500/40 text-red-600 dark:text-red-400 cursor-pointer"
+                                  >
+                                    Reject
+                                  </button>
+                                </>
+                              )}
                               <Button
                                 type="button"
                                 variant="secondary"
                                 size="sm"
-                                onClick={() => {
-                                  setPathaoCustomer(c);
-                                  setPathaoModalOpen(true);
-                                }}
+                                disabled={checkingFraudId === c.id}
+                                onClick={() => void initiatePathaoDispatch(c)}
                                 title={
                                   latestParcelByCustomer[c.id]
                                     ? `Courier: ${latestParcelByCustomer[c.id].orderStatus}`
@@ -1915,7 +2582,9 @@ export const CustomersPage: React.FC = () => {
                               >
                                 <Truck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
                                 <span className="hidden xl:inline">
-                                  {latestParcelByCustomer[c.id]?.consignmentId
+                                  {checkingFraudId === c.id
+                                    ? 'Checking...'
+                                    : latestParcelByCustomer[c.id]?.consignmentId
                                     ? latestParcelByCustomer[c.id].consignmentId
                                     : t.customers.sendToPathaoBtn}
                                 </span>
@@ -1924,7 +2593,14 @@ export const CustomersPage: React.FC = () => {
                                 type="button"
                                 variant="secondary"
                                 size="sm"
-                                onClick={() => navigate('/receipts', { state: { customer: c } })}
+                                onClick={() =>
+                                  navigate('/receipts', {
+                                    state: {
+                                      customer: c,
+                                      parcel: latestParcelByCustomer[c.id] || null,
+                                    },
+                                  })
+                                }
                                 title={t.customers.receiptBtn}
                               >
                                 <FileText className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
@@ -1997,8 +2673,7 @@ export const CustomersPage: React.FC = () => {
             setEditingCustomer(null);
           }}
           onSavedAndSendPathao={(savedCustomer) => {
-            setPathaoCustomer(savedCustomer);
-            setPathaoModalOpen(true);
+            void initiatePathaoDispatch(savedCustomer);
           }}
         />
       )}
@@ -2024,6 +2699,7 @@ export const CustomersPage: React.FC = () => {
             setPathaoCustomer(null);
           }}
           onSuccess={(result) => {
+            setSelectedIds(new Set());
             setPathaoNotice(
               result.mode === 'api'
                 ? `${t.pathao.dispatchSuccessPrefix} ${result.consignmentId}`
@@ -2032,6 +2708,307 @@ export const CustomersPage: React.FC = () => {
           }}
         />
       )}
+
+      {/* Batch Send Selected Orders to Pathao / Courier Modal */}
+      <Modal
+        open={batchPathaoOpen}
+        onClose={() => {
+          if (!batchSubmitting) setBatchPathaoOpen(false);
+        }}
+        maxWidthClass="max-w-2xl"
+        title={`Send ${selectedCustomers.length} Selected Orders to Courier`}
+        subtitle={`Automatic phone fraud check uses your ≥${activeFraudThreshold}% delivery ratio gate.`}
+      >
+        <div className="p-4 sm:p-6 space-y-4 overflow-y-auto max-h-[78vh] text-xs">
+          {batchError && (
+            <div className="border border-red-500/30 bg-red-500/10 rounded-lg p-3 text-red-600 dark:text-red-300">
+              {batchError}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="batch-courier-integ"
+                className="block font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+              >
+                Courier Account
+              </label>
+              <select
+                id="batch-courier-integ"
+                value={batchIntegrationId}
+                onChange={(e) => setBatchIntegrationId(e.target.value)}
+                className="w-full px-3 py-2 bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg focus:outline-none focus:border-[#22c55e]"
+              >
+                {activeCourierIntegrations.map((integ) => (
+                  <option key={integ.id} value={integ.id}>
+                    {integ.label} — {COURIER_PROVIDER_LABELS[integ.provider]} ({integ.environment})
+                  </option>
+                ))}
+                {(activeCourierIntegrations.length === 0 ||
+                  batchServerStatus?.accountScope === 'default') && (
+                  <option value="">Default Pathao Configuration</option>
+                )}
+              </select>
+            </div>
+
+            {batchProvider === 'pathao' && (
+              <div>
+                <label
+                  htmlFor="batch-pathao-store"
+                  className="block font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+                >
+                  Pathao Pickup Store
+                </label>
+                {batchStores.length > 0 ? (
+                  <select
+                    id="batch-pathao-store"
+                    value={batchStoreId}
+                    onChange={(e) => setBatchStoreId(e.target.value)}
+                    className="w-full px-3 py-2 bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg focus:outline-none focus:border-[#22c55e]"
+                  >
+                    {batchStores.map((s) => (
+                      <option key={s.store_id} value={s.store_id}>
+                        {s.store_name} (#{s.store_id})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    id="batch-pathao-store"
+                    type="number"
+                    min="0"
+                    value={Number(batchStoreId) > 0 ? batchStoreId : ''}
+                    onChange={(e) => setBatchStoreId(e.target.value)}
+                    placeholder="Optional Pathao Store ID"
+                    className="w-full px-3 py-2 font-mono bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg focus:outline-none focus:border-[#22c55e]"
+                  />
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-[11px] text-zinc-500">
+              <span>Selected Orders ({selectedCustomers.length})</span>
+              {batchChecksLoading && <span>Checking phone fraud scores...</span>}
+            </div>
+            <div className="divide-y divide-zinc-200 dark:divide-[#27272a] border border-zinc-200 dark:border-[#27272a] rounded-xl overflow-hidden">
+              {selectedCustomers.map((c) => {
+                const totals = getCustomerOrderTotals(c);
+                const cod =
+                  totals.orderTotal > 0
+                    ? Math.max(0, Math.round(totals.orderTotal - Math.max(0, Number(c.paidAmount) || 0)))
+                    : Math.round(c.totalSpent || 0);
+                const check = batchPhoneChecks[c.id];
+                const gate = check
+                  ? evaluatePhoneCourierGate(
+                      check.successRate,
+                      check.hasHistory,
+                      activeFraudThreshold
+                    )
+                  : { shouldWarn: false };
+                const approved = batchFraudApprovedIds.has(c.id);
+
+                return (
+                  <div
+                    key={c.id}
+                    className="p-3 bg-zinc-50/70 dark:bg-[#09090b]/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                        {c.name}{' '}
+                        <span className="font-mono font-normal text-zinc-500">· {c.phone}</span>
+                      </p>
+                      <p className="text-[11px] text-zinc-500 truncate mt-0.5">
+                        {formatCustomerOrderItemsSummary(c)} · COD:{' '}
+                        <span className="font-mono text-emerald-700 dark:text-[#4ade80]">
+                          {formatMoney(cod, 'BDT')}
+                        </span>
+                      </p>
+                    </div>
+                    <div className="shrink-0 flex items-center gap-2">
+                      {check && gate.shouldWarn ? (
+                        <label className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/30 text-[11px] text-amber-800 dark:text-amber-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={approved}
+                            onChange={(e) => {
+                              setBatchFraudApprovedIds((prev) => {
+                                const next = new Set(prev);
+                                if (e.target.checked) next.add(c.id);
+                                else next.delete(c.id);
+                                return next;
+                              });
+                            }}
+                            className="w-3.5 h-3.5 accent-[#22c55e]"
+                          />
+                          <span>{check.successRate}% — Approve</span>
+                        </label>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 dark:bg-[#22c55e]/10 border border-emerald-200 dark:border-[#22c55e]/30 text-[11px] text-emerald-700 dark:text-[#4ade80]">
+                          {check?.hasHistory ? `${check.successRate}% OK` : 'Ready'}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="pt-3 border-t border-zinc-200 dark:border-[#27272a] flex flex-col-reverse sm:flex-row justify-end gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={Boolean(batchSubmitting)}
+              onClick={() => setBatchPathaoOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={Boolean(batchSubmitting)}
+              onClick={() => void handleRunBatchDispatch('queued')}
+            >
+              <Truck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+              <span>{batchSubmitting === 'queued' ? 'Queueing...' : 'Save Selected to Queue'}</span>
+            </Button>
+            <Button
+              type="button"
+              disabled={
+                Boolean(batchSubmitting) ||
+                batchChecksLoading ||
+                (batchProvider === 'pathao' && !batchServerStatus?.configured) ||
+                batchProvider === 'custom'
+              }
+              onClick={() => void handleRunBatchDispatch('api')}
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>
+                {batchSubmitting === 'api'
+                  ? 'Sending...'
+                  : `Send via ${COURIER_PROVIDER_LABELS[batchProvider]}`}
+              </span>
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Courier Phone Fraud Risk Confirmation Modal */}
+      <Modal
+        open={Boolean(fraudWarningModal)}
+        onClose={() => setFraudWarningModal(null)}
+        maxWidthClass="max-w-md"
+        title="Courier Success Rate Warning"
+        subtitle="Verify with the buyer before sending this parcel to Pathao."
+      >
+        {fraudWarningModal && (
+          <div className="p-4 sm:p-6 space-y-4 text-xs">
+            <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-1.5 text-amber-800 dark:text-amber-200">
+              <p className="font-semibold text-sm flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>
+                  Success Rate {fraudWarningModal.check.successRate}% (Below {activeFraudThreshold}% Gate)
+                </span>
+              </p>
+              <p className="font-mono text-[11px]">
+                Customer: {fraudWarningModal.customer.name} · {fraudWarningModal.customer.phone}
+              </p>
+              <div className="grid grid-cols-4 gap-2 pt-2 font-mono tabular-nums text-center">
+                <div className="p-1.5 rounded bg-white/60 dark:bg-[#09090b]/70">
+                  <span className="block text-[10px] opacity-75">Total</span>
+                  <strong>{fraudWarningModal.check.totalOrders}</strong>
+                </div>
+                <div className="p-1.5 rounded bg-white/60 dark:bg-[#09090b]/70 text-emerald-700 dark:text-[#4ade80]">
+                  <span className="block text-[10px] opacity-75">Delivered</span>
+                  <strong>{fraudWarningModal.check.deliveredCount}</strong>
+                </div>
+                <div className="p-1.5 rounded bg-white/60 dark:bg-[#09090b]/70 text-amber-700 dark:text-amber-300">
+                  <span className="block text-[10px] opacity-75">Returned</span>
+                  <strong>{fraudWarningModal.check.returnedCount}</strong>
+                </div>
+                <div className="p-1.5 rounded bg-white/60 dark:bg-[#09090b]/70 text-red-700 dark:text-red-400">
+                  <span className="block text-[10px] opacity-75">Fraud</span>
+                  <strong>{fraudWarningModal.check.fraudCount}</strong>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => setFraudWarningModal(null)}
+              >
+                Cancel Dispatch
+              </Button>
+              <Button
+                type="button"
+                onClick={() => {
+                  const nextCustomer = fraudWarningModal.customer;
+                  setFraudWarningModal(null);
+                  setPathaoCustomer(nextCustomer);
+                  setPathaoModalOpen(true);
+                }}
+              >
+                Contacted Buyer — Dispatch Now
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Return / Fraud Reason Prompt Modal */}
+      <Modal
+        open={Boolean(returnPromptModal)}
+        onClose={() => setReturnPromptModal(null)}
+        maxWidthClass="max-w-md"
+        title="Record Return / Fraud Reason"
+        subtitle="Add why this parcel was returned or not received so CSV and ledger keep complete history."
+      >
+        {returnPromptModal && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const target = returnPromptModal;
+              setReturnPromptModal(null);
+              void executeStatusChange(target.customer, target.nextStatus, target.reason.trim());
+            }}
+            className="p-4 sm:p-6 space-y-4"
+          >
+            <div className="text-xs text-zinc-600 dark:text-zinc-300">
+              Updating <strong className="text-zinc-900 dark:text-zinc-100">{returnPromptModal.customer.name}</strong> to{' '}
+              <strong className="text-red-600 dark:text-red-400">
+                {statusLabels[returnPromptModal.nextStatus] || returnPromptModal.nextStatus}
+              </strong>
+            </div>
+            <textarea
+              rows={3}
+              maxLength={500}
+              value={returnPromptModal.reason}
+              onChange={(e) =>
+                setReturnPromptModal((prev) =>
+                  prev ? { ...prev, reason: e.target.value } : null
+                )
+              }
+              placeholder="e.g., Customer phone switched off at gate, refused COD, size mismatch..."
+              className="w-full px-3 py-2 text-sm bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg focus:outline-none focus:border-[#22c55e]"
+            />
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => setReturnPromptModal(null)}
+              >
+                Cancel
+              </Button>
+              <Button type="submit">Save Status & Reason</Button>
+            </div>
+          </form>
+        )}
+      </Modal>
     </DashboardShell>
   );
 };

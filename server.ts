@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -6,11 +7,21 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type AuthedRequest, enforceCsrfHeader, requireAuth } from './server/auth.ts';
 import { createApiRouter } from './server/routes.ts';
+import { ensureDatabaseSchema } from './src/db/ensureSchema.ts';
 import {
+  appendActivityLogInDb,
+  bumpWebsiteIntegrationOrderCountInDb,
+  findPathaoParcelForLookupInDb,
+  generateServerId,
   getPathaoParcelByIdInDb,
+  getWebsiteIntegrationByIdPublicInDb,
   listCourierIntegrationsInDb,
+  listCustomersInDb,
+  reconcileCustomerOrderInventoryInDb,
   resolveActiveCourierIntegrationInDb,
+  upsertCustomerInDb,
 } from './src/db/ledger.ts';
+import { websiteOrderWebhookSchema } from './src/lib/validators/schemas.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -358,7 +369,101 @@ async function resolvePathaoCityIdByDistrict(
   }
 }
 
+function normalizeIncomingWebsitePayload(raw: Record<string, unknown>) {
+  // Already in EkTally webhook format
+  if (raw.customerName && raw.phone && Array.isArray(raw.items)) {
+    return raw;
+  }
+
+  // WooCommerce Order Webhook format
+  if (raw.billing && typeof raw.billing === 'object' && Array.isArray(raw.line_items)) {
+    const billing = raw.billing as Record<string, unknown>;
+    const shipping = (raw.shipping && typeof raw.shipping === 'object'
+      ? raw.shipping
+      : {}) as Record<string, unknown>;
+    const fullName =
+      [shipping.first_name || billing.first_name, shipping.last_name || billing.last_name]
+        .filter(Boolean)
+        .join(' ')
+        .trim() || 'Website Customer';
+    const addressParts = [
+      shipping.address_1 || billing.address_1,
+      shipping.address_2 || billing.address_2,
+      shipping.city || billing.city,
+    ]
+      .map((s) => String(s || '').trim())
+      .filter(Boolean);
+    const items = (raw.line_items as Array<Record<string, unknown>>).map((li) => {
+      const qty = Math.max(1, Number(li.quantity) || 1);
+      const total = Number(li.total) || Number(li.subtotal) || 0;
+      const unitPrice = Number(li.price) || (qty > 0 ? Math.round((total / qty) * 100) / 100 : 0);
+      return {
+        productName: String(li.name || 'Website Product').slice(0, 160),
+        productColor: '',
+        productSize: '',
+        quantity: qty,
+        unitPrice,
+      };
+    });
+    return {
+      externalOrderId: String(raw.number || raw.id || '').slice(0, 120),
+      customerName: fullName.slice(0, 140),
+      phone: String(billing.phone || shipping.phone || '').trim(),
+      email: String(billing.email || '').trim().slice(0, 140),
+      address: addressParts.join(', ').slice(0, 240),
+      district: String(shipping.city || shipping.state || billing.city || 'Dhaka').slice(0, 80),
+      deliveryCharge: Math.max(0, Number(raw.shipping_total) || 0),
+      paidAmount: String(raw.status || '').toLowerCase() === 'completed' || raw.date_paid ? Math.max(0, Number(raw.total) || 0) : 0,
+      items,
+      orderDetails: items.map((i) => `${i.productName} x${i.quantity}`).join(', ').slice(0, 500),
+      notes: String(raw.customer_note || '').slice(0, 1000),
+    };
+  }
+
+  // Shopify Order Webhook format
+  if (Array.isArray(raw.line_items)) {
+    const cust = (raw.customer && typeof raw.customer === 'object' ? raw.customer : {}) as Record<string, unknown>;
+    const ship = (raw.shipping_address && typeof raw.shipping_address === 'object'
+      ? raw.shipping_address
+      : raw.billing_address && typeof raw.billing_address === 'object'
+      ? raw.billing_address
+      : {}) as Record<string, unknown>;
+    const fullName =
+      String(ship.name || '').trim() ||
+      [cust.first_name, cust.last_name].filter(Boolean).join(' ').trim() ||
+      'Shopify Customer';
+    const items = (raw.line_items as Array<Record<string, unknown>>).map((li) => ({
+      productName: String(li.title || li.name || 'Product').slice(0, 160),
+      productColor: '',
+      productSize: String(li.variant_title || '').slice(0, 40),
+      quantity: Math.max(1, Number(li.quantity) || 1),
+      unitPrice: Math.max(0, Number(li.price) || 0),
+    }));
+    const shippingLines = Array.isArray(raw.shipping_lines)
+      ? (raw.shipping_lines as Array<Record<string, unknown>>)
+      : [];
+    const deliveryCharge = shippingLines.reduce((sum, l) => sum + (Number(l.price) || 0), 0);
+    return {
+      externalOrderId: String(raw.order_number || raw.name || raw.id || '').slice(0, 120),
+      customerName: fullName.slice(0, 140),
+      phone: String(ship.phone || cust.phone || raw.phone || '').trim(),
+      email: String(raw.email || cust.email || '').trim().slice(0, 140),
+      address: [ship.address1, ship.address2, ship.city].filter(Boolean).join(', ').slice(0, 240),
+      district: String(ship.city || ship.province || 'Dhaka').slice(0, 80),
+      deliveryCharge,
+      paidAmount: String(raw.financial_status || '').toLowerCase() === 'paid' ? Math.max(0, Number(raw.total_price) || 0) : 0,
+      items,
+      orderDetails: items.map((i) => `${i.productName}${i.productSize ? ` (${i.productSize})` : ''} x${i.quantity}`).join(', ').slice(0, 500),
+      notes: String(raw.note || '').slice(0, 1000),
+    };
+  }
+
+  return raw;
+}
+
 async function startServer() {
+  await ensureDatabaseSchema();
+
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -376,7 +481,228 @@ async function startServer() {
     });
   });
 
+  // Public Website Order Sync Webhook (authenticates via per-integration SHA-256 secret token)
+  app.post('/api/public/website-orders/:integrationId', async (req, res, next) => {
+    try {
+      const integrationId = String(req.params.integrationId || '').trim();
+      if (!/^[a-zA-Z0-9_-]{4,128}$/.test(integrationId)) {
+        res.status(400).json({ error: 'Invalid integration ID.' });
+        return;
+      }
+
+      const integration = await getWebsiteIntegrationByIdPublicInDb(integrationId);
+      if (!integration || !integration.isActive) {
+        res.status(404).json({ error: 'Website integration not found or disabled.' });
+        return;
+      }
+
+      const authHeader = String(req.headers.authorization || '').trim();
+      const headerSecret = String(req.headers['x-webhook-secret'] || '').trim();
+      const providedToken = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : headerSecret;
+
+      if (!providedToken) {
+        res.status(401).json({ error: 'Webhook secret token required in Authorization Bearer or X-Webhook-Secret.' });
+        return;
+      }
+
+      const providedHash = crypto.createHash('sha256').update(providedToken).digest('hex');
+      const expectedBuf = Buffer.from(integration.webhookTokenHash, 'utf8');
+      const providedBuf = Buffer.from(providedHash, 'utf8');
+      if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+        res.status(403).json({ error: 'Invalid webhook secret token.' });
+        return;
+      }
+
+      const normalized = normalizeIncomingWebsitePayload((req.body || {}) as Record<string, unknown>);
+      const parsed = websiteOrderWebhookSchema.safeParse(normalized);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid website order payload.' });
+        return;
+      }
+
+      const payload = parsed.data;
+      const now = new Date();
+      const dhakaNow = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Dhaka' }));
+      const todayDhaka = `${dhakaNow.getFullYear()}-${String(dhakaNow.getMonth() + 1).padStart(2, '0')}-${String(dhakaNow.getDate()).padStart(2, '0')}`;
+      const orderDate = (payload.orderDate || '').trim().slice(0, 10) || todayDhaka;
+      const existingCustomers = await listCustomersInDb(integration.userId);
+      const maxSerial = existingCustomers
+        .filter((c) => (c.businessId || '') === (integration.businessId || ''))
+        .reduce((m, c) => Math.max(m, Number(c.serialNumber) || 0), 0);
+
+      const items = payload.items.map((it, idx) => ({
+        id: `web_${idx + 1}`,
+        productId: (it.productId || '').trim().slice(0, 128),
+        productName: it.productName.trim().slice(0, 160),
+        productColor: (it.productColor || '').trim().slice(0, 60),
+        productSize: (it.productSize || '').trim().slice(0, 40),
+        quantity: Math.max(1, Math.round(it.quantity)),
+        unitPrice: Math.max(0, Math.round(it.unitPrice * 100) / 100),
+      }));
+      const totalQty = items.reduce((s, it) => s + it.quantity, 0);
+      const productSubtotal = Math.round(items.reduce((s, it) => s + it.quantity * it.unitPrice, 0) * 100) / 100;
+      const deliveryCharge = Math.max(0, Math.round((Number(payload.deliveryCharge) || 0) * 100) / 100);
+      const amountToCollect = Math.round((productSubtotal + deliveryCharge) * 100) / 100;
+      const paidAmount = Math.min(amountToCollect, Math.max(0, Math.round((Number(payload.paidAmount) || 0) * 100) / 100));
+      const dueAmount = Math.max(0, Math.round((amountToCollect - paidAmount) * 100) / 100);
+      const customerId = generateServerId('cst');
+      const approvalStatus = integration.autoApprove ? 'approved' : 'pending_approval';
+      const orderStatus = dueAmount <= 0.001 && paidAmount > 0 ? 'paid_delivered' : 'pending';
+
+      let stockDeductedItems: Array<{ productId: string; productColor?: string; productSize?: string; quantity: number }> = [];
+      if (approvalStatus === 'approved') {
+        const inv = await reconcileCustomerOrderInventoryInDb({
+          uid: integration.userId,
+          businessId: integration.businessId || '',
+          customerId,
+          customerName: payload.customerName,
+          orderStatus,
+          orderDate,
+          oldDeducted: [],
+          orderItems: items,
+        });
+        stockDeductedItems = inv.nextDeductedItems;
+      }
+
+      await upsertCustomerInDb(
+        {
+          id: customerId,
+          userId: integration.userId,
+          businessId: integration.businessId || '',
+          serialNumber: maxSerial + 1,
+          orderDate,
+          bookedDate: '',
+          name: payload.customerName.trim().slice(0, 140),
+          phone: payload.phone.trim().slice(0, 20),
+          numberOption: 'Call / Phone',
+          email: (payload.email || '').trim().slice(0, 140),
+          address: (payload.address || '').trim().slice(0, 240),
+          district: (payload.district || 'Dhaka').trim().slice(0, 80) || 'Dhaka',
+          zone: (payload.zone || '').trim().slice(0, 80),
+          area: (payload.area || '').trim().slice(0, 80),
+          itemType: 'parcel',
+          storeName: integration.name.slice(0, 120),
+          merchantOrderId: (payload.externalOrderId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64),
+          itemWeight: 0.5,
+          productName: items.map((i) => i.productName).join(', ').slice(0, 160),
+          productSize: items.map((i) => i.productSize).filter(Boolean).join(', ').slice(0, 40),
+          quantity: totalQty,
+          unitPrice: totalQty > 0 ? Math.round((productSubtotal / totalQty) * 100) / 100 : 0,
+          items,
+          deliveryCharge,
+          amountToCollect,
+          paidAmount,
+          dueAmount,
+          stockDeductedItems,
+          orderDetails:
+            (payload.orderDetails || items.map((i) => `${i.productName} x${i.quantity}`).join(', ')).slice(0, 500),
+          orderStatus,
+          returnReason: '',
+          source: 'website',
+          approvalStatus,
+          externalOrderId: (payload.externalOrderId || '').slice(0, 120),
+          notes: (payload.notes || `Synced from ${integration.name}`).slice(0, 1000),
+          totalOrders: 1,
+          totalSpent: productSubtotal,
+          lastOrderDate: orderDate,
+          createdAt: now,
+          updatedAt: now,
+        },
+        false
+      );
+
+      await bumpWebsiteIntegrationOrderCountInDb(integration.id, now.toISOString());
+      await appendActivityLogInDb({
+        userId: integration.userId,
+        actorEmail: 'website-webhook@ektally.local',
+        mode: 'business',
+        businessId: integration.businessId || '',
+        action: 'website_order_received',
+        summary: `Website order from ${integration.name}: ${payload.customerName} (${payload.phone})`,
+        entityType: 'website',
+        entityId: customerId,
+        amount: productSubtotal,
+        currency: 'BDT',
+      });
+
+      res.status(201).json({
+        ok: true,
+        customerId,
+        approvalStatus,
+        merchantOrderId: payload.externalOrderId || customerId,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.use('/api', createApiRouter());
+
+  app.get('/api/courier/parcel-lookup', requireAuth, async (req, res, next) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const consignmentId = String(req.query.consignmentId || '').trim();
+      const merchantOrderId = String(req.query.merchantOrderId || '').trim();
+      const customerId = String(req.query.customerId || '').trim();
+
+      const localParcel = await findPathaoParcelForLookupInDb(authed.uid, {
+        consignmentId: consignmentId || undefined,
+        merchantOrderId: merchantOrderId || undefined,
+        customerId: customerId || undefined,
+      });
+
+      const targetConsignment = consignmentId || localParcel?.consignmentId || '';
+      let liveInfo: Record<string, unknown> | null = null;
+
+      if (targetConsignment) {
+        try {
+          const cfg = await resolvePathaoConfig(req, localParcel?.courierIntegrationId || undefined);
+          if (cfg.configured) {
+            const result = await pathaoFetch(
+              cfg,
+              `/aladdin/api/v1/orders/${encodeURIComponent(targetConsignment)}/info`,
+              { method: 'GET' }
+            );
+            if (result.ok && result.data?.data && typeof result.data.data === 'object') {
+              liveInfo = result.data.data as Record<string, unknown>;
+            }
+          }
+        } catch {
+          // Non-fatal: still return local parcel match if Pathao API is unreachable
+        }
+      }
+
+      if (!localParcel && !liveInfo) {
+        res.status(404).json({ error: 'No matching Pathao parcel found.' });
+        return;
+      }
+
+      res.json({
+        consignmentId: String(liveInfo?.consignment_id || localParcel?.consignmentId || targetConsignment),
+        merchantOrderId: String(liveInfo?.merchant_order_id || localParcel?.merchantOrderId || merchantOrderId),
+        orderStatus: String(liveInfo?.order_status || liveInfo?.order_status_slug || localParcel?.orderStatus || 'Pending'),
+        recipientName: String(liveInfo?.recipient_name || localParcel?.recipientName || ''),
+        recipientPhone: String(liveInfo?.recipient_phone || localParcel?.recipientPhone || ''),
+        recipientAddress: String(liveInfo?.recipient_address || localParcel?.recipientAddress || ''),
+        recipientDistrict: String(localParcel?.recipientDistrict || 'Dhaka'),
+        recipientZone: String(liveInfo?.recipient_zone || liveInfo?.zone_name || (localParcel?.zoneId ? `Zone ${localParcel.zoneId}` : '')),
+        recipientArea: String(liveInfo?.recipient_area || liveInfo?.area_name || (localParcel?.areaId ? `Area ${localParcel.areaId}` : '')),
+        amountToCollect: Number(liveInfo?.amount_to_collect ?? localParcel?.amountToCollect ?? 0),
+        deliveryFee: Number(liveInfo?.delivery_fee ?? localParcel?.deliveryFee ?? 0),
+        itemQuantity: Number(liveInfo?.item_quantity ?? localParcel?.itemQuantity ?? 1),
+        itemWeight: Number(liveInfo?.item_weight ?? localParcel?.itemWeight ?? 0.5),
+        courierName: localParcel?.courierProvider === 'steadfast'
+          ? 'Steadfast Courier'
+          : localParcel?.courierProvider === 'redx'
+          ? 'RedX Courier'
+          : 'Pathao Courier',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
 
   // =========================================================================
   // Multi-Courier Unified Status / Test / Dispatch / Tracking

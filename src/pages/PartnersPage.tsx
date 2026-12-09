@@ -7,12 +7,18 @@ import {
   Plus,
   Search,
   Trash2,
+  Wallet,
+  X,
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { useLanguage } from '../context/LanguageContext';
 import { useMode } from '../context/ModeContext';
 import { useBusinessPartners, useSettings } from '../hooks/useBusinessData';
 import { dbService } from '../lib/api/db';
+import {
+  computePartnerAutoShares,
+  resolvePartnerPaymentClient,
+} from '../lib/businessCalc';
 import {
   convertToBdt,
   exportBusinessPartnersCsv,
@@ -38,6 +44,8 @@ export const PartnersPage: React.FC = () => {
   const [editingPartner, setEditingPartner] = useState<BusinessPartner | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [settlingId, setSettlingId] = useState<string | null>(null);
+  const [payDueId, setPayDueId] = useState<string | null>(null);
+  const [payDueInput, setPayDueInput] = useState('');
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -45,6 +53,8 @@ export const PartnersPage: React.FC = () => {
     setConfirmDeleteId(null);
     setEditingPartner(null);
     setModalOpen(false);
+    setPayDueId(null);
+    setPayDueInput('');
     setActionError(null);
   }, [activeBusiness?.id]);
 
@@ -56,11 +66,21 @@ export const PartnersPage: React.FC = () => {
     [partners, matchesBusiness]
   );
 
+  const autoShareById = useMemo(() => {
+    const shares = computePartnerAutoShares(businessPartners, usdRate);
+    const map: Record<string, number> = {};
+    for (const s of shares) {
+      map[s.id] = s.sharePercent;
+    }
+    return map;
+  }, [businessPartners, usdRate]);
+
   const filteredPartners = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return businessPartners.filter((p) => {
-      if (statusFilter === 'due' && !(p.dueAmount > 0)) return false;
-      if (statusFilter === 'settled' && p.dueAmount > 0) return false;
+      const payment = resolvePartnerPaymentClient(p);
+      if (statusFilter === 'due' && !(payment.dueAmount > 0)) return false;
+      if (statusFilter === 'settled' && payment.dueAmount > 0) return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
@@ -72,42 +92,62 @@ export const PartnersPage: React.FC = () => {
 
   const metrics = useMemo(() => {
     let totalInvestBdt = 0;
+    let totalPaidBdt = 0;
     let totalDueBdt = 0;
     let totalShare = 0;
     for (const p of businessPartners) {
-      totalInvestBdt += convertToBdt(p.investedAmount || 0, p.currency || 'BDT', usdRate);
-      totalDueBdt += convertToBdt(p.dueAmount || 0, p.currency || 'BDT', usdRate);
-      totalShare += p.sharePercent || 0;
+      const payment = resolvePartnerPaymentClient(p);
+      const curr = p.currency || 'BDT';
+      totalInvestBdt += convertToBdt(payment.investedAmount, curr, usdRate);
+      totalPaidBdt += convertToBdt(payment.paidAmount, curr, usdRate);
+      totalDueBdt += convertToBdt(payment.dueAmount, curr, usdRate);
+      totalShare += autoShareById[p.id] ?? (p.sharePercent || 0);
     }
     return {
       totalPartners: businessPartners.length,
-      totalInvestBdt,
-      totalDueBdt,
+      totalInvestBdt: Math.round(totalInvestBdt * 100) / 100,
+      totalPaidBdt: Math.round(totalPaidBdt * 100) / 100,
+      totalDueBdt: Math.round(totalDueBdt * 100) / 100,
       totalShare: Math.round(totalShare * 100) / 100,
     };
-  }, [businessPartners, usdRate]);
+  }, [businessPartners, usdRate, autoShareById]);
 
   const handleClearDue = async (partner: BusinessPartner) => {
-    if (!user || partner.dueAmount <= 0) return;
+    if (!user) return;
+    const payment = resolvePartnerPaymentClient(partner);
+    if (payment.dueAmount <= 0) return;
     setActionError(null);
     setSettlingId(partner.id);
     try {
-      await dbService.saveBusinessPartner(
-        user,
-        {
-          name: partner.name,
-          phone: partner.phone || '',
-          sharePercent: partner.sharePercent || 0,
-          investedAmount: partner.investedAmount || 0,
-          dueAmount: 0,
-          currency: partner.currency || 'BDT',
-          notes: partner.notes || '',
-        },
-        partner,
-        partner.businessId
-      );
+      await dbService.updateBusinessPartnerPayment(user, partner, payment.investedAmount);
+      if (payDueId === partner.id) {
+        setPayDueId(null);
+        setPayDueInput('');
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to clear partner due.');
+    } finally {
+      setSettlingId(null);
+    }
+  };
+
+  const handleApplyPayDue = async (partner: BusinessPartner) => {
+    if (!user) return;
+    const addAmount = Number(payDueInput);
+    if (Number.isNaN(addAmount) || addAmount <= 0) return;
+    const payment = resolvePartnerPaymentClient(partner);
+    const nextPaid = Math.min(
+      payment.investedAmount,
+      Math.round((payment.paidAmount + addAmount) * 100) / 100
+    );
+    setActionError(null);
+    setSettlingId(partner.id);
+    try {
+      await dbService.updateBusinessPartnerPayment(user, partner, nextPaid);
+      setPayDueId(null);
+      setPayDueInput('');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to record partner payment.');
     } finally {
       setSettlingId(null);
     }
@@ -180,12 +220,28 @@ export const PartnersPage: React.FC = () => {
             <p className="text-xl sm:text-2xl font-semibold font-mono tabular-nums text-zinc-900 dark:text-zinc-100 mt-1.5 sm:mt-2">
               {metrics.totalPartners.toLocaleString('en-BD')}
             </p>
+            <p className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 mt-1">
+              {t.partners.totalEquity}: {metrics.totalShare}%
+            </p>
+          </Card>
+
+          <Card className="p-4 sm:p-5">
+            <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Paid Capital</p>
+            <p className="text-xl sm:text-2xl font-semibold font-mono tabular-nums text-emerald-600 dark:text-[#4ade80] mt-1.5 sm:mt-2">
+              {formatMoney(metrics.totalPaidBdt, 'BDT')}
+            </p>
+            <p className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 mt-1">
+              Auto equity calculated from paid
+            </p>
           </Card>
 
           <Card className="p-4 sm:p-5">
             <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400">{t.partners.totalInvested}</p>
-            <p className="text-xl sm:text-2xl font-semibold font-mono tabular-nums text-emerald-600 dark:text-[#4ade80] mt-1.5 sm:mt-2">
+            <p className="text-xl sm:text-2xl font-semibold font-mono tabular-nums text-zinc-900 dark:text-zinc-100 mt-1.5 sm:mt-2">
               {formatMoney(metrics.totalInvestBdt, 'BDT')}
+            </p>
+            <p className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 mt-1">
+              Total pledged commitment
             </p>
           </Card>
 
@@ -197,13 +253,6 @@ export const PartnersPage: React.FC = () => {
               }`}
             >
               {formatMoney(metrics.totalDueBdt, 'BDT')}
-            </p>
-          </Card>
-
-          <Card className="p-4 sm:p-5">
-            <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400">{t.partners.totalEquity}</p>
-            <p className="text-xl sm:text-2xl font-semibold font-mono tabular-nums text-zinc-900 dark:text-zinc-100 mt-1.5 sm:mt-2">
-              {metrics.totalShare}%
             </p>
           </Card>
         </section>
@@ -284,7 +333,15 @@ export const PartnersPage: React.FC = () => {
               {/* Mobile Partner Cards */}
               <div className="md:hidden divide-y divide-zinc-200 dark:divide-[#27272a]">
                 {filteredPartners.map((p) => {
-                  const hasDue = p.dueAmount > 0;
+                  const payment = resolvePartnerPaymentClient(p);
+                  const hasDue = payment.dueAmount > 0;
+                  const sharePct = autoShareById[p.id] ?? (p.sharePercent || 0);
+                  const statusLabel =
+                    payment.status === 'paid'
+                      ? 'Full Paid'
+                      : payment.status === 'partial'
+                      ? 'Partial Paid'
+                      : t.partners.duePendingBadge;
                   return (
                     <div key={p.id} className="p-4 space-y-3">
                       <div className="flex items-start justify-between gap-2">
@@ -295,19 +352,19 @@ export const PartnersPage: React.FC = () => {
                           )}
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
-                          {p.sharePercent > 0 && (
-                            <span className="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded bg-zinc-100 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] text-zinc-800 dark:text-zinc-200">
-                              {p.sharePercent}%
-                            </span>
-                          )}
+                          <span className="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded bg-zinc-100 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] text-zinc-800 dark:text-zinc-200">
+                            {sharePct}%
+                          </span>
                           <span
                             className={`text-[11px] font-medium px-2 py-0.5 rounded border ${
-                              hasDue
+                              payment.status === 'paid'
+                                ? 'bg-emerald-50 dark:bg-[#22c55e]/10 text-emerald-700 dark:text-[#4ade80] border-emerald-200 dark:border-[#22c55e]/30'
+                                : payment.status === 'partial'
                                 ? 'bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30'
-                                : 'bg-emerald-50 dark:bg-[#22c55e]/10 text-emerald-700 dark:text-[#4ade80] border-emerald-200 dark:border-[#22c55e]/30'
+                                : 'bg-red-50 dark:bg-red-500/10 text-red-700 dark:text-red-300 border-red-200 dark:border-red-500/30'
                             }`}
                           >
-                            {hasDue ? t.partners.duePendingBadge : t.partners.settledBadge}
+                            {statusLabel}
                           </span>
                         </div>
                       </div>
@@ -316,13 +373,17 @@ export const PartnersPage: React.FC = () => {
                         <p className="text-xs text-zinc-700 dark:text-zinc-300 leading-relaxed">{p.notes}</p>
                       )}
 
-                      <div className="grid grid-cols-2 gap-2 p-2.5 rounded-lg bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] text-xs">
+                      <div className="grid grid-cols-3 gap-2 p-2.5 rounded-lg bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] text-xs">
                         <div>
-                          <span className="block text-[11px] text-zinc-600 dark:text-zinc-400">
-                            {t.partners.investCol}
+                          <span className="block text-[11px] text-zinc-600 dark:text-zinc-400">Total</span>
+                          <span className="font-mono tabular-nums text-zinc-900 dark:text-zinc-100 font-semibold">
+                            {formatMoney(payment.investedAmount, p.currency || 'BDT')}
                           </span>
+                        </div>
+                        <div className="text-center">
+                          <span className="block text-[11px] text-zinc-600 dark:text-zinc-400">Paid</span>
                           <span className="font-mono tabular-nums text-emerald-600 dark:text-[#4ade80] font-semibold">
-                            {formatMoney(p.investedAmount || 0, p.currency || 'BDT')}
+                            {formatMoney(payment.paidAmount, p.currency || 'BDT')}
                           </span>
                         </div>
                         <div className="text-right">
@@ -334,24 +395,74 @@ export const PartnersPage: React.FC = () => {
                               hasDue ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-700 dark:text-zinc-300'
                             }`}
                           >
-                            {formatMoney(p.dueAmount || 0, p.currency || 'BDT')}
+                            {formatMoney(payment.dueAmount, p.currency || 'BDT')}
                           </span>
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2 pt-1">
-                        {hasDue && (
+                      {payDueId === p.id && hasDue && (
+                        <div className="flex items-center gap-2 p-2 rounded-lg bg-zinc-100 dark:bg-[#09090b] border border-[#22c55e]/40">
+                          <input
+                            type="number"
+                            min="0.01"
+                            max={payment.dueAmount}
+                            step="0.01"
+                            value={payDueInput}
+                            onChange={(e) => setPayDueInput(e.target.value)}
+                            placeholder="Add payment"
+                            className="flex-1 min-w-0 px-2.5 py-1.5 text-sm font-mono bg-white dark:bg-[#121214] border border-zinc-300 dark:border-[#27272a] rounded text-zinc-900 dark:text-zinc-100"
+                          />
                           <Button
                             type="button"
-                            variant="secondary"
                             size="sm"
-                            className="flex-1 min-w-[125px] min-h-[40px]"
-                            disabled={settlingId === p.id}
-                            onClick={() => handleClearDue(p)}
+                            disabled={settlingId === p.id || !payDueInput || Number(payDueInput) <= 0}
+                            onClick={() => void handleApplyPayDue(p)}
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
-                            <span>{t.partners.clearDue}</span>
+                            Apply
                           </Button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPayDueId(null);
+                              setPayDueInput('');
+                            }}
+                            aria-label="Cancel pay due"
+                            className="p-1.5 text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {hasDue && (
+                          <>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              className="flex-1 min-w-[100px] min-h-[40px]"
+                              disabled={settlingId === p.id}
+                              onClick={() => {
+                                setPayDueId(payDueId === p.id ? null : p.id);
+                                setPayDueInput(String(payment.dueAmount));
+                              }}
+                            >
+                              <Wallet className="w-3.5 h-3.5 text-amber-500" />
+                              <span>Pay Due</span>
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              className="flex-1 min-w-[115px] min-h-[40px]"
+                              disabled={settlingId === p.id}
+                              onClick={() => void handleClearDue(p)}
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                              <span>Mark Paid</span>
+                            </Button>
+                          </>
                         )}
                         <button
                           type="button"
@@ -405,8 +516,9 @@ export const PartnersPage: React.FC = () => {
                   <thead>
                     <tr className="border-b border-zinc-200 dark:border-[#27272a] bg-zinc-50 dark:bg-[#121214] text-xs font-medium text-zinc-600 dark:text-zinc-400">
                       <th className="py-3 px-4">{t.partners.partnerCol}</th>
-                      <th className="py-3 px-4 text-right">{t.partners.shareCol}</th>
+                      <th className="py-3 px-4 text-right">Auto Share %</th>
                       <th className="py-3 px-4 text-right">{t.partners.investCol}</th>
+                      <th className="py-3 px-4 text-right">Paid</th>
                       <th className="py-3 px-4 text-right">{t.partners.dueCol}</th>
                       <th className="py-3 px-4">{t.partners.statusCol}</th>
                       <th className="py-3 px-4 text-right">{t.common.actions}</th>
@@ -414,10 +526,18 @@ export const PartnersPage: React.FC = () => {
                   </thead>
                   <tbody className="divide-y divide-zinc-200 dark:divide-[#27272a] text-sm">
                     {filteredPartners.map((p) => {
-                      const hasDue = p.dueAmount > 0;
+                      const payment = resolvePartnerPaymentClient(p);
+                      const hasDue = payment.dueAmount > 0;
+                      const sharePct = autoShareById[p.id] ?? (p.sharePercent || 0);
+                      const statusLabel =
+                        payment.status === 'paid'
+                          ? 'Full Paid'
+                          : payment.status === 'partial'
+                          ? 'Partial Paid'
+                          : t.partners.duePendingBadge;
                       return (
                         <tr key={p.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-900/60 transition-colors align-top">
-                          <td className="py-3 px-4 max-w-[280px]">
+                          <td className="py-3 px-4 max-w-[260px]">
                             <p className="font-medium text-zinc-900 dark:text-zinc-100">{p.name}</p>
                             {p.phone && (
                               <p className="text-xs font-mono text-zinc-600 dark:text-zinc-400 mt-0.5">{p.phone}</p>
@@ -427,42 +547,93 @@ export const PartnersPage: React.FC = () => {
                             )}
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
-                            {p.sharePercent > 0 ? `${p.sharePercent}%` : '—'}
+                            {sharePct > 0 ? `${sharePct}%` : '0%'}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-medium text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
+                            {formatMoney(payment.investedAmount, p.currency || 'BDT')}
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-emerald-600 dark:text-[#4ade80] whitespace-nowrap">
-                            {formatMoney(p.investedAmount || 0, p.currency || 'BDT')}
+                            {formatMoney(payment.paidAmount, p.currency || 'BDT')}
                           </td>
                           <td
                             className={`py-3 px-4 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
                               hasDue ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-500 dark:text-zinc-400'
                             }`}
                           >
-                            {formatMoney(p.dueAmount || 0, p.currency || 'BDT')}
+                            {formatMoney(payment.dueAmount, p.currency || 'BDT')}
                           </td>
                           <td className="py-3 px-4 whitespace-nowrap">
                             <span
                               className={`inline-block text-[11px] font-medium px-2 py-0.5 rounded border ${
-                                hasDue
+                                payment.status === 'paid'
+                                  ? 'bg-emerald-50 dark:bg-[#22c55e]/10 text-emerald-700 dark:text-[#4ade80] border-emerald-200 dark:border-[#22c55e]/30'
+                                  : payment.status === 'partial'
                                   ? 'bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30'
-                                  : 'bg-emerald-50 dark:bg-[#22c55e]/10 text-emerald-700 dark:text-[#4ade80] border-emerald-200 dark:border-[#22c55e]/30'
+                                  : 'bg-red-50 dark:bg-red-500/10 text-red-700 dark:text-red-300 border-red-200 dark:border-red-500/30'
                               }`}
                             >
-                              {hasDue ? t.partners.duePendingBadge : t.partners.settledBadge}
+                              {statusLabel}
                             </span>
+                            {payDueId === p.id && hasDue && (
+                              <div className="flex items-center gap-1.5 mt-1.5">
+                                <input
+                                  type="number"
+                                  min="0.01"
+                                  max={payment.dueAmount}
+                                  step="0.01"
+                                  value={payDueInput}
+                                  onChange={(e) => setPayDueInput(e.target.value)}
+                                  className="w-24 px-2 py-1 text-xs font-mono bg-white dark:bg-[#09090b] border border-[#22c55e]/50 rounded text-zinc-900 dark:text-zinc-100"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={settlingId === p.id || !payDueInput || Number(payDueInput) <= 0}
+                                  onClick={() => void handleApplyPayDue(p)}
+                                  className="px-2 py-1 text-xs font-semibold bg-[#22c55e] text-zinc-950 rounded cursor-pointer"
+                                >
+                                  Apply
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPayDueId(null);
+                                    setPayDueInput('');
+                                  }}
+                                  className="p-1 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
                               {hasDue && (
-                                <Button
-                                  type="button"
-                                  variant="secondary"
-                                  size="sm"
-                                  disabled={settlingId === p.id}
-                                  onClick={() => handleClearDue(p)}
-                                >
-                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
-                                  <span>{t.partners.clearDue}</span>
-                                </Button>
+                                <>
+                                  <Button
+                                    type="button"
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={settlingId === p.id}
+                                    onClick={() => {
+                                      setPayDueId(payDueId === p.id ? null : p.id);
+                                      setPayDueInput(String(payment.dueAmount));
+                                    }}
+                                  >
+                                    <Wallet className="w-3.5 h-3.5 text-amber-500" />
+                                    <span>Pay Due</span>
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={settlingId === p.id}
+                                    onClick={() => void handleClearDue(p)}
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                                    <span>Mark Paid</span>
+                                  </Button>
+                                </>
                               )}
                               <button
                                 type="button"

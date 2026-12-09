@@ -47,6 +47,7 @@ export interface TranslationStrings {
     pathaoDelivery: string;
     personalLoans: string;
     receiptStudio: string;
+    calculator: string;
     settingsData: string;
     settingsBudget: string;
     myProfile: string;
@@ -265,6 +266,7 @@ export interface TranslationStrings {
     districtAddress: string;
     orders: string;
     totalSpent: string;
+    collectedAmount: string;
     receiptBtn: string;
     orderProductCol: string;
     numberOptionLabel: string;
@@ -741,6 +743,7 @@ export const TRANSLATIONS: Record<AppLanguage, TranslationStrings> = {
       pathaoDelivery: 'Pathao Delivery',
       personalLoans: 'Loans (Given & Taken)',
       receiptStudio: 'Receipt Studio',
+      calculator: 'Business Calc',
       settingsData: 'Settings & Data',
       settingsBudget: 'Settings & Budget',
       myProfile: 'My Profile',
@@ -965,6 +968,7 @@ export const TRANSLATIONS: Record<AppLanguage, TranslationStrings> = {
       districtAddress: 'Location',
       orders: 'Orders',
       totalSpent: 'Total Spent',
+      collectedAmount: 'Collected Amount',
       receiptBtn: 'Receipt',
       orderProductCol: 'Order & Product Details',
       numberOptionLabel: 'Which Number Option',
@@ -1454,6 +1458,7 @@ export const TRANSLATIONS: Record<AppLanguage, TranslationStrings> = {
       pathaoDelivery: 'পাঠাও ডেলিভারি',
       personalLoans: 'ধার ও লোন হিসাব',
       receiptStudio: 'রসিদ / মেমো স্টুডিও',
+      calculator: 'বিজনেস ক্যালকুলেটর',
       settingsData: 'সেটিংস ও ডেটা',
       settingsBudget: 'সেটিংস ও বাজেট',
       myProfile: 'আমার প্রোফাইল',
@@ -1677,6 +1682,7 @@ export const TRANSLATIONS: Record<AppLanguage, TranslationStrings> = {
       districtAddress: 'লোকেশন / ঠিকানা',
       orders: 'অর্ডার',
       totalSpent: 'মোট খরচ',
+      collectedAmount: 'সংগ্রহকৃত টাকা',
       receiptBtn: 'রসিদ',
       orderProductCol: 'অর্ডার ও পণ্যের বিবরণ',
       numberOptionLabel: 'কোন নাম্বার অপশন',

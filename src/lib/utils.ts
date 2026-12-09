@@ -530,15 +530,16 @@ export function resolveExpensePayment(
   return { paidAmount: paid, dueAmount: due, paymentStatus };
 }
 
-export function exportExpensesCsv(
+export function buildExpensesCsvExportData(
   expenses: Expense[],
   categoryLabels?: Record<string, string>
-) {
+): { headers: string[]; rows: (string | number)[][] } {
   const headers = [
     'Mode',
     'Date',
     'Title',
     'Category',
+    'CategoryKey',
     'Quantity',
     'Per Piece Price',
     'Total Amount',
@@ -576,6 +577,7 @@ export function exportExpensesCsv(
       e.date,
       e.title,
       resolveCategoryLabel(e.category, categoryLabels),
+      e.category,
       e.quantity ? e.quantity : '',
       e.unitPrice ? e.unitPrice.toFixed(2) : '',
       e.amount.toFixed(2),
@@ -584,14 +586,14 @@ export function exportExpensesCsv(
       statusLabel,
       e.currency,
       e.paymentMethod,
-      e.adAccountId,
-      e.campaignName,
-      e.partnerOrAgency,
-      e.modelName,
-      e.photographerName,
-      e.studioName,
-      e.vendorOrCourier,
-      e.description,
+      e.adAccountId || '',
+      e.campaignName || '',
+      e.partnerOrAgency || '',
+      e.modelName || '',
+      e.photographerName || '',
+      e.studioName || '',
+      e.vendorOrCourier || '',
+      e.description || '',
     ];
   });
 
@@ -599,6 +601,7 @@ export function exportExpensesCsv(
     rows.push([
       'TOTAL',
       `${expenses.length} Entries`,
+      '',
       '',
       '',
       '',
@@ -620,7 +623,72 @@ export function exportExpensesCsv(
     ]);
   }
 
+  return { headers, rows };
+}
+
+export function exportExpensesCsv(
+  expenses: Expense[],
+  categoryLabels?: Record<string, string>
+) {
+  const { headers, rows } = buildExpensesCsvExportData(expenses, categoryLabels);
   downloadCsv(`bd-expenses-${getTodayDhakaDate()}.csv`, headers, rows);
+}
+
+export function downloadExpenseImportSampleCsv() {
+  const headers = [
+    'Mode',
+    'Date',
+    'Title',
+    'Category',
+    'CategoryKey',
+    'Quantity',
+    'Per Piece Price',
+    'Total Amount',
+    'Paid Amount',
+    'Due Amount',
+    'Payment Status',
+    'Currency',
+    'Payment Method',
+    'Vendor / Courier',
+    'Description',
+  ];
+  const sampleRows = [
+    [
+      'business',
+      getTodayDhakaDate(),
+      'Polybag & Box Packaging Batch',
+      'Packaging & Courier',
+      'operations_packaging',
+      '500',
+      '12',
+      '6000',
+      '6000',
+      '0',
+      'Paid',
+      'BDT',
+      'bKash',
+      'Dhaka Packaging House',
+      '500 branded mailers and tape rolls',
+    ],
+    [
+      'business',
+      getTodayDhakaDate(),
+      'Meta Eid Campaign Boost',
+      'Facebook & Meta Ads',
+      'facebook_ads',
+      '1',
+      '4500',
+      '4500',
+      '3000',
+      '1500',
+      'Partial Paid',
+      'BDT',
+      'Card',
+      'Meta Ad Account',
+      'Conversion campaign for panjabi collection',
+    ],
+  ];
+  downloadCsv('ektally-expenses-sample.csv', headers, sampleRows);
 }
 
 export function exportProductsCsv(products: Product[]) {
@@ -982,9 +1050,13 @@ export function getCustomerPaidProductRevenue(
   }
 
   const payment = resolveCustomerPayment(customer);
-  const currentOrderPaidExclDelivery = Math.round(
-    (payment.paidAmount - totals.deliveryCharge) * 100
-  ) / 100;
+  if (payment.paidAmount <= 0.001) {
+    return 0;
+  }
+  const currentOrderPaidExclDelivery = Math.max(
+    0,
+    Math.round((payment.paidAmount - totals.deliveryCharge) * 100) / 100
+  );
 
   if ((customer.totalOrders || 0) > 1) {
     const netHistorical = getCustomerNetProductRevenue(customer);
@@ -992,10 +1064,10 @@ export function getCustomerPaidProductRevenue(
       totals.productSubtotal > 0
         ? Math.max(
             0,
-            Math.round((totals.productSubtotal - Math.max(0, currentOrderPaidExclDelivery)) * 100) / 100
+            Math.round((totals.productSubtotal - currentOrderPaidExclDelivery) * 100) / 100
           )
         : 0;
-    return Math.round((netHistorical - currentOrderUnpaid) * 100) / 100;
+    return Math.max(0, Math.round((netHistorical - currentOrderUnpaid) * 100) / 100);
   }
 
   return currentOrderPaidExclDelivery;
@@ -1170,6 +1242,9 @@ const CUSTOMER_ORDERS_CSV_HEADERS = [
   'OrderDate',
   'OrderStatus',
   'BookedDate',
+  'ReturnReason',
+  'NumberOption',
+  'Email',
   'ItemType',
   'StoreName',
   'MerchantOrderId',
@@ -1184,17 +1259,22 @@ const CUSTOMER_ORDERS_CSV_HEADERS = [
   'PaidTk',
   'DueTk',
   'TotalSpent',
+  'ProductName',
+  'ProductSize',
+  'UnitPrice',
   'ItemQuantity',
   'ItemWeight',
+  'OrderDetails',
+  'ItemsJson',
   'ItemDesc',
   'SpecialInstruction',
 ];
 
-export function exportCustomersOrdersCsv(
+export function buildCustomerOrdersCsvExportData(
   customers: Customer[],
   latestParcelByCustomer: Record<string, PathaoParcel> = {},
   serialById: Record<string, number> = {}
-) {
+): { headers: string[]; rows: (string | number)[][] } {
   let totalDeliveryChargeSum = 0;
   let totalAmountToCollectSum = 0;
   let totalPaidTkSum = 0;
@@ -1213,30 +1293,34 @@ export function exportCustomersOrdersCsv(
     const deliveryCharge = totals.deliveryCharge;
     const currentOrderTotal = totals.orderTotal;
     const amountToCollect = Math.round(
-      (Number(c.amountToCollect) > 0
+      Number(c.amountToCollect) > 0
         ? Number(c.amountToCollect)
         : currentOrderTotal > 0
         ? currentOrderTotal
-        : c.totalSpent || 0)
+        : c.totalSpent || 0
     );
-    const customerTotalSpent = Math.round(getCustomerNetProductRevenue(c) * 100) / 100;
+    const customerCollectedNet = Math.round(getCustomerPaidProductRevenue(c) * 100) / 100;
     const payment = resolveCustomerPayment(c);
 
     totalDeliveryChargeSum += Math.round(deliveryCharge);
     totalAmountToCollectSum += amountToCollect;
     totalPaidTkSum += payment.paidAmount;
     totalDueTkSum += payment.dueAmount;
-    totalSpentSum += customerTotalSpent;
+    totalSpentSum += customerCollectedNet;
     totalQuantitySum += qty;
 
     const parcel = latestParcelByCustomer[c.id];
     const itemDesc = formatCustomerOrderItemsSummary(c);
+    const itemsJson = totals.items.length > 0 ? JSON.stringify(totals.items) : '';
 
     return [
       serialNumber,
       orderDate,
       formatCustomerOrderStatusLabel(c.orderStatus),
       bookedDate,
+      c.returnReason?.trim() || '',
+      c.numberOption || 'Call / Phone',
+      c.email?.trim() || '',
       c.itemType === 'document' ? 'document' : 'parcel',
       c.storeName?.trim() || parcel?.storeName || '',
       c.merchantOrderId?.trim() || parcel?.merchantOrderId || '',
@@ -1250,9 +1334,14 @@ export function exportCustomersOrdersCsv(
       amountToCollect,
       Math.round(payment.paidAmount * 100) / 100,
       Math.round(payment.dueAmount * 100) / 100,
-      customerTotalSpent,
+      customerCollectedNet,
+      c.productName?.trim() || totals.items.map((i) => i.productName).filter(Boolean).join(', '),
+      c.productSize?.trim() || totals.items.map((i) => i.productSize).filter(Boolean).join(', '),
+      Number(c.unitPrice) || (totals.items[0]?.unitPrice ?? 0),
       qty,
       c.itemWeight && c.itemWeight > 0 ? c.itemWeight : 0.5,
+      c.orderDetails?.trim() || '',
+      itemsJson,
       itemDesc,
       c.notes?.trim() || '',
     ];
@@ -1267,7 +1356,10 @@ export function exportCustomersOrdersCsv(
       '',
       '',
       '',
-      'TOTAL SPENT SUM',
+      '',
+      '',
+      '',
+      'TOTAL COLLECTED NET SUM',
       '',
       '',
       '',
@@ -1278,16 +1370,34 @@ export function exportCustomersOrdersCsv(
       Math.round(totalPaidTkSum * 100) / 100,
       Math.round(totalDueTkSum * 100) / 100,
       Math.round(totalSpentSum * 100) / 100,
+      '',
+      '',
+      '',
       totalQuantitySum,
+      '',
+      '',
       '',
       '',
       '',
     ]);
   }
 
+  return { headers: CUSTOMER_ORDERS_CSV_HEADERS, rows };
+}
+
+export function exportCustomersOrdersCsv(
+  customers: Customer[],
+  latestParcelByCustomer: Record<string, PathaoParcel> = {},
+  serialById: Record<string, number> = {}
+) {
+  const { headers, rows } = buildCustomerOrdersCsvExportData(
+    customers,
+    latestParcelByCustomer,
+    serialById
+  );
   downloadPathaoStandardCsv(
     `customer-orders-${getTodayDhakaDate()}.csv`,
-    CUSTOMER_ORDERS_CSV_HEADERS,
+    headers,
     rows
   );
 }
@@ -1482,15 +1592,18 @@ export function normalizeImportedOrderStatus(raw: string): CustomerOrderStatus {
   ) {
     return 'paid_delivered';
   }
-  if (s === 'paid_return' || s.includes('paid return') || s.includes('paid / return')) {
-    return 'paid_return';
-  }
   if (
     s === 'unpaid_return' ||
     s === 'rejected' ||
     s.includes('unpaid return') ||
-    s.includes('return')
+    s.includes('unpaid / return')
   ) {
+    return 'unpaid_return';
+  }
+  if (s === 'paid_return' || s.includes('paid return') || s.includes('paid / return')) {
+    return 'paid_return';
+  }
+  if (s.includes('return')) {
     return 'unpaid_return';
   }
   if (s === 'no_call' || s.includes('call') || s.includes('fraud')) {

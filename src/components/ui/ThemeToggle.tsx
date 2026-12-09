@@ -26,7 +26,7 @@ export const ThemeToggle: React.FC<ThemeToggleProps> = ({
         aria-label={isDark ? `${t.common.themeLabel}: ${t.common.lightMode}` : `${t.common.themeLabel}: ${t.common.darkMode}`}
         title={isDark ? t.common.lightMode : t.common.darkMode}
         className={cn(
-          'min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg bg-[#09090b]/90 border border-[#4ade80]/20 text-zinc-200 hover:text-zinc-100 transition-colors cursor-pointer shrink-0',
+          'min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg bg-white dark:bg-[#09090b]/90 border border-[#4ade80]/30 dark:border-[#4ade80]/20 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#18181b] hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors cursor-pointer shrink-0',
           className
         )}
       >
@@ -48,7 +48,7 @@ export const ThemeToggle: React.FC<ThemeToggleProps> = ({
           onClick={toggleTheme}
           aria-label={isDark ? `${t.common.themeLabel}: ${t.common.lightMode}` : `${t.common.themeLabel}: ${t.common.darkMode}`}
           title={isDark ? t.common.lightMode : t.common.darkMode}
-          className="sm:hidden min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg bg-[#09090b]/90 border border-[#4ade80]/20 text-zinc-200 hover:text-zinc-100 transition-colors cursor-pointer shrink-0"
+          className="sm:hidden min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg bg-white dark:bg-[#09090b]/90 border border-[#4ade80]/30 dark:border-[#4ade80]/20 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#18181b] hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors cursor-pointer shrink-0"
         >
           {isDark ? (
             <Sun className="w-4 h-4 text-amber-300" aria-hidden="true" />
@@ -72,7 +72,7 @@ export const ThemeToggle: React.FC<ThemeToggleProps> = ({
               'inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
               theme === 'dark'
                 ? 'bg-[#22c55e] text-zinc-950 font-semibold'
-                : 'text-zinc-400 hover:text-zinc-100'
+                : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
             )}
           >
             <Moon className="w-3 h-3 shrink-0" aria-hidden="true" />
@@ -87,7 +87,7 @@ export const ThemeToggle: React.FC<ThemeToggleProps> = ({
               'inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
               theme === 'light'
                 ? 'bg-[#22c55e] text-zinc-950 font-semibold'
-                : 'text-zinc-400 hover:text-zinc-100'
+                : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
             )}
           >
             <Sun className="w-3 h-3 shrink-0" aria-hidden="true" />
@@ -115,7 +115,7 @@ export const ThemeToggle: React.FC<ThemeToggleProps> = ({
           'flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1 text-xs rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
           theme === 'dark'
             ? 'bg-[#22c55e] text-zinc-950 font-semibold'
-            : 'text-zinc-400 hover:text-zinc-100'
+            : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
         )}
       >
         <Moon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -129,7 +129,7 @@ export const ThemeToggle: React.FC<ThemeToggleProps> = ({
           'flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1 text-xs rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
           theme === 'light'
             ? 'bg-[#22c55e] text-zinc-950 font-semibold'
-            : 'text-zinc-400 hover:text-zinc-100'
+            : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
         )}
       >
         <Sun className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />

@@ -3,6 +3,7 @@ import { ImagePlus, Layers, Palette, Plus, Trash2 } from 'lucide-react';
 import {
   AppUser,
   CurrencyCode,
+  ExpensePaymentStatus,
   Product,
   ProductCategoryAttributes,
   ProductColorVariant,
@@ -84,6 +85,11 @@ export const ProductModal: React.FC<ProductModalProps> = ({
   const [newColorInput, setNewColorInput] = useState('');
   const [customSizeInputs, setCustomSizeInputs] = useState<Record<string, string>>({});
 
+  // Auto-expense logging on create
+  const [logInitialExpense, setLogInitialExpense] = useState(true);
+  const [initialPayStatus, setInitialPayStatus] = useState<ExpensePaymentStatus>('paid');
+  const [initialPaidAmount, setInitialPaidAmount] = useState('');
+
   const [photos, setPhotos] = useState<StagedAssetInput[]>([]);
   const [removedIds, setRemovedIds] = useState<string[]>([]);
   const [processingPhotos, setProcessingPhotos] = useState(false);
@@ -153,6 +159,9 @@ export const ProductModal: React.FC<ProductModalProps> = ({
       setNotes('');
       setAttributes({});
       setVariants([]);
+      setLogInitialExpense(true);
+      setInitialPayStatus('paid');
+      setInitialPaidAmount('');
       setPhotos([]);
     }
   }, [open, editingProduct, defaultCurrency, defaultThreshold, user]);
@@ -305,6 +314,17 @@ export const ProductModal: React.FC<ProductModalProps> = ({
           })),
       }));
 
+    const totalInitialPurchaseCost =
+      Math.round(Math.max(0, Number(purchaseCost) || 0) * effectiveStockQty * 100) / 100;
+    const parsedInitialPaid =
+      initialPayStatus === 'paid'
+        ? totalInitialPurchaseCost
+        : initialPayStatus === 'due'
+        ? 0
+        : initialPaidAmount.trim() === ''
+        ? undefined
+        : Math.max(0, Number(initialPaidAmount) || 0);
+
     const parsed = productSchema.safeParse({
       name,
       sku,
@@ -317,6 +337,15 @@ export const ProductModal: React.FC<ProductModalProps> = ({
       notes,
       variants: cleanedVariants,
       attributes: cleanedAttributes,
+      ...(!editingProduct && totalInitialPurchaseCost > 0
+        ? {
+            logInitialExpense,
+            initialExpensePaymentStatus: initialPayStatus,
+            ...(parsedInitialPaid !== undefined
+              ? { initialExpensePaidAmount: parsedInitialPaid }
+              : {}),
+          }
+        : { logInitialExpense: false }),
     });
 
     if (!parsed.success) {
@@ -938,6 +967,74 @@ export const ProductModal: React.FC<ProductModalProps> = ({
             </div>
           )}
         </div>
+
+        {!editingProduct &&
+          effectiveStockQty > 0 &&
+          (Number(purchaseCost) || 0) > 0 && (
+            <div className="p-3.5 rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] space-y-3">
+              <label className="flex items-start gap-2.5 text-xs text-zinc-800 dark:text-zinc-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={logInitialExpense}
+                  onChange={(e) => setLogInitialExpense(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded border-zinc-300 dark:border-[#27272a] accent-[#22c55e]"
+                />
+                <span>
+                  Auto-log initial inventory purchase to Business Expenses (
+                  <strong className="font-mono tabular-nums text-emerald-700 dark:text-[#4ade80]">
+                    {effectiveStockQty} × {Number(purchaseCost) || 0} ={' '}
+                    {Math.round(effectiveStockQty * (Number(purchaseCost) || 0) * 100) / 100}{' '}
+                    {currency}
+                  </strong>
+                  )
+                </span>
+              </label>
+
+              {logInitialExpense && (
+                <div className="space-y-2.5 pl-6">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'paid', label: 'Paid' },
+                        { id: 'partial', label: 'Partial Paid' },
+                        { id: 'due', label: 'Due' },
+                      ] as const
+                    ).map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => setInitialPayStatus(st.id)}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md border cursor-pointer transition-colors ${
+                          initialPayStatus === st.id
+                            ? st.id === 'paid'
+                              ? 'bg-[#22c55e]/15 border-[#22c55e] text-emerald-700 dark:text-[#4ade80]'
+                              : st.id === 'partial'
+                              ? 'bg-amber-500/15 border-amber-500 text-amber-700 dark:text-amber-300'
+                              : 'bg-red-500/15 border-red-500 text-red-700 dark:text-red-300'
+                            : 'bg-white dark:bg-[#121214] border-zinc-200 dark:border-[#27272a] text-zinc-700 dark:text-zinc-300'
+                        }`}
+                      >
+                        {st.label}
+                      </button>
+                    ))}
+                  </div>
+                  {initialPayStatus === 'partial' && (
+                    <Input
+                      label={`Paid Amount (${currency})`}
+                      type="number"
+                      min="0"
+                      max={Math.round(effectiveStockQty * (Number(purchaseCost) || 0) * 100) / 100}
+                      step="0.01"
+                      value={initialPaidAmount}
+                      onChange={(e) => setInitialPaidAmount(e.target.value)}
+                      placeholder="Enter paid amount now"
+                      className="font-mono"
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
         <div className="pt-4 border-t border-zinc-200 dark:border-[#27272a] flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 sm:gap-3">
           <Button

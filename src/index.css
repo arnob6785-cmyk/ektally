@@ -197,24 +197,44 @@ html.light .text-emerald-300:not(#printable-receipt):not(#printable-receipt *):n
 }
 
 /* Interactive hovers & cards in light mode */
-html.light .hover\:bg-\[\#18181b\]:hover:not(#printable-receipt):not(#printable-receipt *):not(.keep-dark):not(.keep-dark *) {
+html.light :is(
+  .hover\:bg-\[\#18181b\],
+  .hover\:bg-\[\#18181b\]\/50,
+  .hover\:bg-\[\#18181b\]\/80,
+  .hover\:bg-\[\#121214\],
+  .hover\:bg-\[\#14171a\],
+  .hover\:bg-\[\#09090b\],
+  .hover\:bg-\[\#09090b\]\/40,
+  .hover\:bg-\[\#09090b\]\/60,
+  .hover\:bg-zinc-900,
+  .hover\:bg-zinc-900\/60,
+  .hover\:bg-zinc-900\/50
+):hover:not(#printable-receipt):not(#printable-receipt *):not(.keep-dark):not(.keep-dark *) {
   background-color: #f1f5f9;
 }
 
-html.light .hover\:bg-zinc-800:hover:not(#printable-receipt):not(#printable-receipt *):not(.keep-dark):not(.keep-dark *) {
+html.light :is(
+  .hover\:bg-zinc-800,
+  .hover\:bg-zinc-800\/70,
+  .hover\:bg-zinc-800\/50,
+  .hover\:bg-zinc-700
+):hover:not(#printable-receipt):not(#printable-receipt *):not(.keep-dark):not(.keep-dark *) {
   background-color: #e2e8f0;
 }
 
-html.light .hover\:bg-zinc-900:hover:not(#printable-receipt):not(#printable-receipt *):not(.keep-dark):not(.keep-dark *) {
-  background-color: #f1f5f9;
-}
-
-html.light .hover\:text-zinc-100:hover:not(#printable-receipt):not(#printable-receipt *):not(.keep-dark):not(.keep-dark *) {
+html.light :is(
+  .hover\:text-zinc-100,
+  .hover\:text-zinc-200
+):hover:not(#printable-receipt):not(#printable-receipt *):not(.keep-dark):not(.keep-dark *) {
   color: #0f172a;
 }
 
-html.light .hover\:text-zinc-200:hover:not(#printable-receipt):not(#printable-receipt *):not(.keep-dark):not(.keep-dark *) {
-  color: #1e293b;
+html.light .hover\:text-zinc-300:hover:not(#printable-receipt):not(#printable-receipt *):not(.keep-dark):not(.keep-dark *) {
+  color: #334155;
+}
+
+html.light .hover\:text-white:hover:not(.bg-\[\#22c55e\]):not(#printable-receipt):not(#printable-receipt *):not(.keep-dark):not(.keep-dark *) {
+  color: #0f172a;
 }
 
 html.light .hover\:text-\[\#86efac\]:hover:not(#printable-receipt):not(#printable-receipt *) {

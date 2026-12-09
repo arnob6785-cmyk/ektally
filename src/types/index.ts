@@ -72,6 +72,7 @@ export interface UserSettings {
   personalMonthlyBudget: number;
   address: string;
   phone: string;
+  fraudThresholdPercent?: number;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -112,6 +113,8 @@ export interface Expense {
   photographerName: string;
   studioName: string;
   vendorOrCourier: string;
+  sourceProductId?: string;
+  sourceStockLogId?: string;
   receiptThumb: string;
   receiptCount: number;
   createdAt?: Timestamp;
@@ -290,6 +293,10 @@ export interface Customer {
   stockDeductedItems?: StockDeductedItem[];
   orderDetails?: string;
   orderStatus?: CustomerOrderStatus;
+  returnReason?: string;
+  source?: 'manual' | 'csv' | 'website';
+  approvalStatus?: 'approved' | 'pending_approval' | 'rejected';
+  externalOrderId?: string;
   notes: string;
   totalOrders: number;
   totalSpent: number;
@@ -306,7 +313,9 @@ export interface BusinessPartner {
   phone: string;
   sharePercent: number;
   investedAmount: number;
+  paidAmount?: number;
   dueAmount: number;
+  paymentStatus?: ExpensePaymentStatus;
   currency: CurrencyCode;
   notes: string;
   createdAt?: Timestamp;
@@ -341,9 +350,11 @@ export interface ActivityLog {
     | 'pathao_created'
     | 'pathao_updated'
     | 'pathao_deleted'
-    | 'courier_updated';
+    | 'courier_updated'
+    | 'website_order_received'
+    | 'website_order_approved';
   summary: string;
-  entityType: 'expense' | 'product' | 'customer' | 'partner' | 'receipt' | 'loan' | 'pathao' | 'courier';
+  entityType: 'expense' | 'product' | 'customer' | 'partner' | 'receipt' | 'loan' | 'pathao' | 'courier' | 'website';
   entityId: string;
   amount: number;
   currency: CurrencyCode;
@@ -433,9 +444,22 @@ export interface PathaoParcel {
 export type ReceiptLogoType = 'monogram' | 'uploaded' | 'minimal_text';
 export type ReceiptLogoSize = 'sm' | 'md' | 'lg';
 export type ReceiptLogoPosition = 'left' | 'center';
-export type ReceiptTextStyle = 'modern_sans' | 'classic_serif' | 'mono_thermal';
+export type ReceiptTextStyle =
+  | 'modern_sans'
+  | 'classic_serif'
+  | 'mono_thermal'
+  | 'editorial_display'
+  | 'compact_grotesk'
+  | 'bangla_clean';
 export type ReceiptFontSizeScale = 'sm' | 'md' | 'lg';
-export type ReceiptPaperStyle = 'a4_clean' | 'pos_thermal' | 'dark_luxury';
+export type ReceiptPaperStyle =
+  | 'a4_clean'
+  | 'a5_half'
+  | 'pos_thermal'
+  | 'thermal_58mm'
+  | 'sticker_4x6'
+  | 'sticker_3x2'
+  | 'dark_luxury';
 export type ReceiptStatus = 'paid' | 'partial' | 'cod' | 'unpaid';
 export type DeliveryZone = 'inside_dhaka' | 'outside_dhaka' | 'pickup';
 export type ReceiptPaymentMethod =
@@ -521,6 +545,13 @@ export interface CustomerReceipt {
   paidAmount: number;
   dueAmount: number;
   footerNote: string;
+  isCourierSticker?: boolean;
+  pathaoConsignmentId?: string;
+  pathaoOrderId?: string;
+  recipientZone?: string;
+  recipientArea?: string;
+  itemQuantity?: number;
+  itemWeight?: number;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -545,5 +576,36 @@ export interface UserProfileData {
   photoUrl: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+}
+
+export type WebsitePlatform = 'woocommerce' | 'shopify' | 'custom_webhook';
+
+export interface WebsiteIntegration {
+  id: string;
+  userId: string;
+  businessId?: string;
+  name: string;
+  platform: WebsitePlatform;
+  websiteUrl: string;
+  webhookTokenPreview: string;
+  autoApprove: boolean;
+  isActive: boolean;
+  orderCount: number;
+  lastOrderAt: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface PhoneFraudCheckResult {
+  phone: string;
+  totalOrders: number;
+  deliveredCount: number;
+  returnedCount: number;
+  fraudCount: number;
+  inProgressCount: number;
+  successRate: number;
+  hasHistory: boolean;
+  source: 'internal' | 'hybrid';
+  externalSummary?: string;
 }
 

@@ -24,6 +24,7 @@ import {
   type StoredReceiptLineItem,
   users,
   userSettings,
+  websiteIntegrations,
 } from './schema.ts';
 
 export const BUSINESS_EXPENSE_CATEGORIES: Record<string, string> = {
@@ -263,6 +264,24 @@ export function sanitizeCourierIntegrationRow(row: typeof courierIntegrations.$i
   };
 }
 
+export function sanitizeWebsiteIntegrationRow(row: typeof websiteIntegrations.$inferSelect) {
+  return {
+    id: row.id,
+    userId: row.userId,
+    businessId: row.businessId,
+    name: row.name,
+    platform: row.platform,
+    websiteUrl: row.websiteUrl,
+    webhookTokenPreview: row.webhookTokenPreview,
+    autoApprove: row.autoApprove,
+    isActive: row.isActive,
+    orderCount: row.orderCount,
+    lastOrderAt: row.lastOrderAt,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
 export async function getWorkspaceSnapshotInDb(uid: string) {
   try {
     const [
@@ -280,6 +299,7 @@ export async function getWorkspaceSnapshotInDb(uid: string) {
       parcelRows,
       courierRows,
       receiptRows,
+      websiteRows,
       logRows,
     ] = await Promise.all([
       db.select().from(users).where(eq(users.uid, uid)).limit(1),
@@ -301,6 +321,7 @@ export async function getWorkspaceSnapshotInDb(uid: string) {
       db.select().from(pathaoParcels).where(eq(pathaoParcels.userId, uid)),
       db.select().from(courierIntegrations).where(eq(courierIntegrations.userId, uid)),
       db.select().from(customerReceipts).where(eq(customerReceipts.userId, uid)),
+      db.select().from(websiteIntegrations).where(eq(websiteIntegrations.userId, uid)),
       db
         .select()
         .from(activityLogs)
@@ -336,6 +357,7 @@ export async function getWorkspaceSnapshotInDb(uid: string) {
       pathaoParcels: parcelRows,
       courierIntegrations: courierRows.map(sanitizeCourierIntegrationRow),
       customerReceipts: receiptRows,
+      websiteIntegrations: websiteRows.map(sanitizeWebsiteIntegrationRow),
       activityLogs: logRows,
     };
   } catch (error) {
@@ -819,8 +841,9 @@ export async function appendProductStockLogInDb(entry: {
   notes?: string;
 }) {
   try {
+    const id = generateServerId('stkl');
     await db.insert(productStockLogs).values({
-      id: generateServerId('stkl'),
+      id,
       userId: entry.userId,
       businessId: (entry.businessId || '').slice(0, 128),
       productId: entry.productId,
@@ -838,6 +861,7 @@ export async function appendProductStockLogInDb(entry: {
       notes: (entry.notes || '').slice(0, 400),
       createdAt: new Date(),
     });
+    return id;
   } catch (error) {
     wrapDbError('appendProductStockLogInDb', error);
   }
@@ -966,7 +990,7 @@ export async function restockProductInDb(
       })
       .where(and(eq(products.id, productId), eq(products.userId, uid)));
 
-    await appendProductStockLogInDb({
+    const stockLogId = await appendProductStockLogInDb({
       userId: uid,
       businessId: existing.businessId || '',
       productId,
@@ -989,6 +1013,7 @@ export async function restockProductInDb(
     ]);
     return {
       product: { ...existing, stockQty: nextTotal, purchaseCost: nextPurchaseCost },
+      stockLogId,
       products: nextProducts,
       productStockLogs: nextStockLogs,
     };
@@ -1296,11 +1321,49 @@ export async function upsertPartnerInDb(
   }
 }
 
+export async function recomputePartnerSharesInDb(uid: string, businessId: string) {
+  try {
+    const all = await db
+      .select()
+      .from(businessPartners)
+      .where(and(eq(businessPartners.userId, uid), eq(businessPartners.businessId, businessId || '')));
+    if (all.length === 0) return [];
+
+    const totalPaid = all.reduce((sum, p) => {
+      const pPaid =
+        Number(p.paidAmount) > 0
+          ? Number(p.paidAmount)
+          : Math.max(0, (Number(p.investedAmount) || 0) - (Number(p.dueAmount) || 0));
+      return sum + Math.max(0, pPaid);
+    }, 0);
+
+    const now = new Date();
+    for (const p of all) {
+      const pPaid =
+        Number(p.paidAmount) > 0
+          ? Number(p.paidAmount)
+          : Math.max(0, (Number(p.investedAmount) || 0) - (Number(p.dueAmount) || 0));
+      const share = totalPaid > 0 ? Math.round((pPaid / totalPaid) * 10000) / 100 : 0;
+      await db
+        .update(businessPartners)
+        .set({ sharePercent: share, paidAmount: Math.max(0, pPaid), updatedAt: now })
+        .where(and(eq(businessPartners.id, p.id), eq(businessPartners.userId, uid)));
+    }
+    return await listPartnersInDb(uid);
+  } catch (error) {
+    wrapDbError('recomputePartnerSharesInDb', error);
+  }
+}
+
 export async function deletePartnerInDb(uid: string, partnerId: string) {
   try {
+    const target = await getPartnerByIdInDb(uid, partnerId);
     await db
       .delete(businessPartners)
       .where(and(eq(businessPartners.id, partnerId), eq(businessPartners.userId, uid)));
+    if (target) {
+      await recomputePartnerSharesInDb(uid, target.businessId || '');
+    }
     return await listPartnersInDb(uid);
   } catch (error) {
     wrapDbError('deletePartnerInDb', error);
@@ -1679,6 +1742,148 @@ export async function deleteCustomerReceiptInDb(uid: string, receiptId: string) 
     return await listCustomerReceiptsInDb(uid);
   } catch (error) {
     wrapDbError('deleteCustomerReceiptInDb', error);
+  }
+}
+
+export async function updateFraudThresholdInDb(uid: string, thresholdPercent: number) {
+  try {
+    const clamped = Math.max(1, Math.min(100, Math.round(thresholdPercent * 100) / 100));
+    const [updated] = await db
+      .update(userSettings)
+      .set({ fraudThresholdPercent: clamped, updatedAt: new Date() })
+      .where(eq(userSettings.userId, uid))
+      .returning();
+    return updated ?? null;
+  } catch (error) {
+    wrapDbError('updateFraudThresholdInDb', error);
+  }
+}
+
+export async function insertExpenseBatchInDb(uid: string, rows: Array<typeof expenses.$inferInsert>) {
+  try {
+    if (rows.length > 0) {
+      await db.insert(expenses).values(rows);
+    }
+    return await listExpensesInDb(uid);
+  } catch (error) {
+    wrapDbError('insertExpenseBatchInDb', error);
+  }
+}
+
+export async function listWebsiteIntegrationsInDb(uid: string) {
+  try {
+    const rows = await db
+      .select()
+      .from(websiteIntegrations)
+      .where(eq(websiteIntegrations.userId, uid));
+    return rows.map(sanitizeWebsiteIntegrationRow);
+  } catch (error) {
+    wrapDbError('listWebsiteIntegrationsInDb', error);
+  }
+}
+
+export async function getWebsiteIntegrationByIdPublicInDb(integrationId: string) {
+  try {
+    const rows = await db
+      .select()
+      .from(websiteIntegrations)
+      .where(eq(websiteIntegrations.id, integrationId))
+      .limit(1);
+    return rows[0] ?? null;
+  } catch (error) {
+    wrapDbError('getWebsiteIntegrationByIdPublicInDb', error);
+  }
+}
+
+export async function getWebsiteIntegrationOwnedInDb(uid: string, integrationId: string) {
+  try {
+    const rows = await db
+      .select()
+      .from(websiteIntegrations)
+      .where(and(eq(websiteIntegrations.id, integrationId), eq(websiteIntegrations.userId, uid)))
+      .limit(1);
+    return rows[0] ?? null;
+  } catch (error) {
+    wrapDbError('getWebsiteIntegrationOwnedInDb', error);
+  }
+}
+
+export async function upsertWebsiteIntegrationInDb(
+  row: typeof websiteIntegrations.$inferInsert,
+  isUpdate: boolean
+) {
+  try {
+    if (isUpdate) {
+      await db
+        .update(websiteIntegrations)
+        .set({ ...row, createdAt: undefined })
+        .where(
+          and(eq(websiteIntegrations.id, row.id), eq(websiteIntegrations.userId, row.userId))
+        );
+    } else {
+      await db.insert(websiteIntegrations).values(row);
+    }
+    return await listWebsiteIntegrationsInDb(row.userId);
+  } catch (error) {
+    wrapDbError('upsertWebsiteIntegrationInDb', error);
+  }
+}
+
+export async function bumpWebsiteIntegrationOrderCountInDb(integrationId: string, orderDateIso: string) {
+  try {
+    const existing = await getWebsiteIntegrationByIdPublicInDb(integrationId);
+    if (!existing) return;
+    await db
+      .update(websiteIntegrations)
+      .set({
+        orderCount: (Number(existing.orderCount) || 0) + 1,
+        lastOrderAt: orderDateIso,
+        updatedAt: new Date(),
+      })
+      .where(eq(websiteIntegrations.id, integrationId));
+  } catch (error) {
+    wrapDbError('bumpWebsiteIntegrationOrderCountInDb', error);
+  }
+}
+
+export async function deleteWebsiteIntegrationInDb(uid: string, integrationId: string) {
+  try {
+    await db
+      .delete(websiteIntegrations)
+      .where(and(eq(websiteIntegrations.id, integrationId), eq(websiteIntegrations.userId, uid)));
+    return await listWebsiteIntegrationsInDb(uid);
+  } catch (error) {
+    wrapDbError('deleteWebsiteIntegrationInDb', error);
+  }
+}
+
+export async function findPathaoParcelForLookupInDb(
+  uid: string,
+  params: { consignmentId?: string; merchantOrderId?: string; customerId?: string }
+) {
+  try {
+    const rows = await db.select().from(pathaoParcels).where(eq(pathaoParcels.userId, uid));
+    if (params.consignmentId) {
+      const target = params.consignmentId.trim().toLowerCase();
+      const match = rows.find((p) => p.consignmentId.trim().toLowerCase() === target);
+      if (match) return match;
+    }
+    if (params.merchantOrderId) {
+      const target = params.merchantOrderId.trim().toLowerCase();
+      const match = rows.find((p) => p.merchantOrderId.trim().toLowerCase() === target);
+      if (match) return match;
+    }
+    if (params.customerId) {
+      const target = params.customerId.trim();
+      const matching = rows.filter((p) => p.customerId === target);
+      if (matching.length > 0) {
+        matching.sort((a, b) => (b.createdAt?.getTime() || 0) - (a.createdAt?.getTime() || 0));
+        return matching[0];
+      }
+    }
+    return null;
+  } catch (error) {
+    wrapDbError('findPathaoParcelForLookupInDb', error);
   }
 }
 

@@ -40,6 +40,7 @@ import {
   resolveActivityLogMode,
   resolveExpenseMode,
 } from '../lib/utils';
+import { resolvePartnerPaymentClient } from '../lib/businessCalc';
 import { DateRangePreset, LoanDirection } from '../types';
 import { DashboardShell } from '../components/layout/DashboardShell';
 import { OverviewCharts } from '../components/dashboard/OverviewCharts';
@@ -156,14 +157,14 @@ export const DashboardPage: React.FC = () => {
     const totalUnits = businessProducts.reduce((sum, p) => sum + p.stockQty, 0);
     const lowOrOutCount = businessProducts.filter((p) => getStockStatus(p) !== 'in_stock').length;
 
-    const totalInvestedBdt = businessPartners.reduce(
-      (sum, p) => sum + convertToBdt(p.investedAmount || 0, p.currency || 'BDT', usdToBdtRate),
-      0
-    );
-    const totalPartnerDueBdt = businessPartners.reduce(
-      (sum, p) => sum + convertToBdt(p.dueAmount || 0, p.currency || 'BDT', usdToBdtRate),
-      0
-    );
+    const totalInvestedBdt = businessPartners.reduce((sum, p) => {
+      const payment = resolvePartnerPaymentClient(p);
+      return sum + convertToBdt(payment.paidAmount, p.currency || 'BDT', usdToBdtRate);
+    }, 0);
+    const totalPartnerDueBdt = businessPartners.reduce((sum, p) => {
+      const payment = resolvePartnerPaymentClient(p);
+      return sum + convertToBdt(payment.dueAmount, p.currency || 'BDT', usdToBdtRate);
+    }, 0);
 
     const totalCustomerSalesBdt = businessCustomers.reduce(
       (sum, c) => sum + getCustomerPaidProductRevenue(c),
@@ -334,7 +335,7 @@ export const DashboardPage: React.FC = () => {
                   className={`px-3 min-h-[38px] sm:min-h-0 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     datePreset === preset.id
                       ? 'bg-[#22c55e] text-zinc-950 font-semibold'
-                      : 'text-zinc-400 hover:text-zinc-100'
+                      : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
                   }`}
                 >
                   {preset.label}
@@ -541,21 +542,21 @@ export const DashboardPage: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <Link
                   to="/partners"
-                  className="inline-flex items-center gap-1.5 px-3 min-h-[40px] sm:min-h-0 py-1.5 text-xs font-medium bg-[#09090b] hover:bg-[#18181b] text-zinc-200 border border-[#27272a] rounded-lg transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3 min-h-[40px] sm:min-h-0 py-1.5 text-xs font-medium bg-white dark:bg-[#09090b] hover:bg-zinc-100 dark:hover:bg-[#18181b] text-zinc-700 dark:text-zinc-200 border border-zinc-200 dark:border-[#27272a] rounded-lg transition-colors whitespace-nowrap"
                 >
                   <Handshake className="w-3.5 h-3.5 text-[#4ade80]" />
                   <span>{t.nav.partners}</span>
                 </Link>
                 <Link
                   to="/customers"
-                  className="inline-flex items-center gap-1.5 px-3 min-h-[40px] sm:min-h-0 py-1.5 text-xs font-medium bg-[#09090b] hover:bg-[#18181b] text-zinc-200 border border-[#27272a] rounded-lg transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3 min-h-[40px] sm:min-h-0 py-1.5 text-xs font-medium bg-white dark:bg-[#09090b] hover:bg-zinc-100 dark:hover:bg-[#18181b] text-zinc-700 dark:text-zinc-200 border border-zinc-200 dark:border-[#27272a] rounded-lg transition-colors whitespace-nowrap"
                 >
                   <Users className="w-3.5 h-3.5 text-[#4ade80]" />
                   <span>{t.nav.customersBd}</span>
                 </Link>
                 <Link
                   to="/expenses"
-                  className="inline-flex items-center gap-1.5 px-3 min-h-[40px] sm:min-h-0 py-1.5 text-xs font-medium bg-[#09090b] hover:bg-[#18181b] text-zinc-200 border border-[#27272a] rounded-lg transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3 min-h-[40px] sm:min-h-0 py-1.5 text-xs font-medium bg-white dark:bg-[#09090b] hover:bg-zinc-100 dark:hover:bg-[#18181b] text-zinc-700 dark:text-zinc-200 border border-zinc-200 dark:border-[#27272a] rounded-lg transition-colors whitespace-nowrap"
                 >
                   <Receipt className="w-3.5 h-3.5 text-[#4ade80]" />
                   <span>{t.nav.businessExpenses}</span>
@@ -589,8 +590,17 @@ export const DashboardPage: React.FC = () => {
                   </p>
                   <Users className="w-3.5 h-3.5 text-[#4ade80] shrink-0" />
                 </div>
-                <p className="text-xl font-semibold font-mono tabular-nums text-[#4ade80] mt-1.5">
-                  {customersLoading ? '—' : formatMoney(businessKpis.totalCustomerSalesBdt, 'BDT')}
+                <p
+                  className={`text-xl font-semibold font-mono tabular-nums mt-1.5 ${
+                    businessKpis.totalCustomerSalesBdt < 0 ? 'text-red-400' : 'text-[#4ade80]'
+                  }`}
+                >
+                  {customersLoading
+                    ? '—'
+                    : `${businessKpis.totalCustomerSalesBdt < 0 ? '-' : ''}${formatMoney(
+                        Math.abs(businessKpis.totalCustomerSalesBdt),
+                        'BDT'
+                      )}`}
                 </p>
                 <p className="text-xs font-mono tabular-nums text-zinc-500 mt-1">
                   {businessKpis.customerCount} {t.dashboard.customersWord} ·{' '}
@@ -656,8 +666,8 @@ export const DashboardPage: React.FC = () => {
                     ? `${t.dashboard.roiLabel}: ${businessKpis.roiPercent > 0 ? '+' : ''}${
                         businessKpis.roiPercent
                       }%`
-                    : `${t.dashboard.capitalBalanceLabel}: ${formatMoney(
-                        businessKpis.capitalBalanceBdt,
+                    : `${t.dashboard.capitalBalanceLabel}: ${businessKpis.capitalBalanceBdt < 0 ? '-' : ''}${formatMoney(
+                        Math.abs(businessKpis.capitalBalanceBdt),
                         'BDT'
                       )}`}
                 </p>

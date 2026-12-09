@@ -34,6 +34,9 @@ const LoansPage = lazy(() => import('./pages/LoansPage').then((m) => ({ default:
 const ReceiptsPage = lazy(() =>
   import('./pages/ReceiptsPage').then((m) => ({ default: m.ReceiptsPage }))
 );
+const BusinessCalcPage = lazy(() =>
+  import('./pages/BusinessCalcPage').then((m) => ({ default: m.BusinessCalcPage }))
+);
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
 );
@@ -143,6 +146,14 @@ export default function App() {
                       element={
                         <ProtectedRoute>
                           <ReceiptsPage />
+                        </ProtectedRoute>
+                      }
+                    />
+                    <Route
+                      path="/calculator"
+                      element={
+                        <ProtectedRoute>
+                          <BusinessCalcPage />
                         </ProtectedRoute>
                       }
                     />

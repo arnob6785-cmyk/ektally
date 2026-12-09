@@ -34,6 +34,7 @@ import { settingsSchema } from '../lib/validators/schemas';
 import { BusinessProfile, CurrencyCode } from '../types';
 import { DashboardShell } from '../components/layout/DashboardShell';
 import { CourierIntegrationsManager } from '../components/courier/CourierIntegrationsManager';
+import { WebsiteIntegrationsCard } from '../components/settings/WebsiteIntegrationsCard';
 import { Button, Card, Input, Select } from '../components/ui';
 import { ThemeToggle } from '../components/ui/ThemeToggle';
 import { PWAInstallButton } from '../components/ui/PWAControls';
@@ -436,7 +437,10 @@ export const SettingsPage: React.FC = () => {
         )}
 
         {mode === 'business' && user && (
-          <CourierIntegrationsManager user={user} activeBusinessId={activeBusinessId} />
+          <>
+            <CourierIntegrationsManager user={user} activeBusinessId={activeBusinessId} />
+            <WebsiteIntegrationsCard user={user} activeBusinessId={activeBusinessId} />
+          </>
         )}
 
         <Card className="p-4 sm:p-6">

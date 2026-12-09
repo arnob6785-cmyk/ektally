@@ -1,5 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertCircle, CheckCircle2, MapPin, Send, Settings, Truck } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  MapPin,
+  Send,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  Truck,
+} from 'lucide-react';
 import { Link } from 'react-router-dom';
 import {
   AppUser,
@@ -8,10 +17,11 @@ import {
   PathaoDeliveryType,
   PathaoItemType,
   PathaoParcel,
+  PhoneFraudCheckResult,
 } from '../../types';
 import { useLanguage } from '../../context/LanguageContext';
 import { useMode } from '../../context/ModeContext';
-import { useCourierIntegrations } from '../../hooks/useBusinessData';
+import { useCourierIntegrations, useSettings } from '../../hooks/useBusinessData';
 import {
   dbService,
   PathaoAreaOption,
@@ -20,6 +30,7 @@ import {
   PathaoStoreOption,
   PathaoZoneOption,
 } from '../../lib/api/db';
+import { evaluatePhoneCourierGate } from '../../lib/businessCalc';
 import { pathaoParcelSchema } from '../../lib/validators/schemas';
 import {
   BD_DISTRICTS,
@@ -31,11 +42,20 @@ import {
 } from '../../lib/utils';
 import { Button, Input, Modal, Select } from '../ui';
 
+export interface PathaoPrefillSeed {
+  merchantOrderId?: string;
+  itemDescription: string;
+  itemQuantity: number;
+  amountToCollect: number;
+  itemWeight?: number;
+}
+
 interface PathaoDispatchModalProps {
   open: boolean;
   user: AppUser;
   customer?: Customer | null;
   editingParcel?: PathaoParcel | null;
+  prefillParcelSeed?: PathaoPrefillSeed | null;
   onClose: () => void;
   onSuccess?: (result: {
     parcelId: string;
@@ -79,14 +99,17 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
   user,
   customer,
   editingParcel,
+  prefillParcelSeed,
   onClose,
   onSuccess,
 }) => {
   const { t } = useLanguage();
   const { activeBusinessId } = useMode();
   const { integrations } = useCourierIntegrations(user, open);
+  const { settings } = useSettings(user, open);
 
   const targetBusinessId = editingParcel ? editingParcel.businessId : activeBusinessId;
+  const fraudThreshold = settings?.fraudThresholdPercent ?? 50;
 
   const activeIntegrations = useMemo(
     () =>
@@ -128,6 +151,9 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
 
   const [submitting, setSubmitting] = useState<'api' | 'queued' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [checkingPhone, setCheckingPhone] = useState(false);
+  const [phoneCheck, setPhoneCheck] = useState<PhoneFraudCheckResult | null>(null);
+  const [fraudGateWarning, setFraudGateWarning] = useState<PhoneFraudCheckResult | null>(null);
 
   const selectedIntegration = useMemo(
     () => activeIntegrations.find((i) => i.id === selectedIntegrationId) || null,
@@ -143,6 +169,8 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
     if (!open) return;
     setErrorMsg(null);
     setSubmitting(null);
+    setPhoneCheck(null);
+    setFraudGateWarning(null);
 
     const preferredIntegration =
       (editingParcel?.courierIntegrationId &&
@@ -175,7 +203,7 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       const qty = Math.max(1, Math.round(totals.totalQuantity || customer.quantity || 1));
       const computedTotal =
         totals.orderTotal > 0
-          ? Math.round(totals.orderTotal)
+          ? Math.max(0, Math.round(totals.orderTotal - Math.max(0, Number(customer.paidAmount) || 0)))
           : Math.round(customer.totalSpent || 0);
       const composedAddress = [
         customer.address?.trim(),
@@ -207,6 +235,33 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       setAmountToCollect(String(Math.max(0, computedTotal)));
       setItemDescription(composedDesc);
       setSpecialInstruction((customer.notes || '').slice(0, 300));
+    } else if (prefillParcelSeed) {
+      setStoreId(String(preferredIntegration?.storeId || 0));
+      setCityId('0');
+      setZoneId('0');
+      setAreaId('0');
+      setMerchantOrderId(
+        (prefillParcelSeed.merchantOrderId?.trim() || generateSafeId('ORD')).slice(0, 28)
+      );
+      setRecipientName('');
+      setRecipientPhone('');
+      setRecipientDistrict('Dhaka');
+      setRecipientAddress('');
+      setDeliveryType(48);
+      setItemType(2);
+      setItemQuantity(String(Math.max(1, Math.round(prefillParcelSeed.itemQuantity || 1))));
+      setItemWeight(
+        String(
+          prefillParcelSeed.itemWeight && prefillParcelSeed.itemWeight > 0
+            ? prefillParcelSeed.itemWeight
+            : 0.5
+        )
+      );
+      setAmountToCollect(
+        String(Math.max(0, Math.round(prefillParcelSeed.amountToCollect || 0)))
+      );
+      setItemDescription((prefillParcelSeed.itemDescription || '').slice(0, 300));
+      setSpecialInstruction('');
     } else {
       setStoreId(String(preferredIntegration?.storeId || 0));
       setCityId('0');
@@ -225,7 +280,7 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       setItemDescription('');
       setSpecialInstruction('');
     }
-  }, [open, customer, editingParcel, activeIntegrations.length]);
+  }, [open, customer, editingParcel, prefillParcelSeed, activeIntegrations.length]);
 
   // Fetch status, stores & Pathao cities when selected integration / provider changes
   useEffect(() => {
@@ -315,9 +370,12 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
     user.email,
   ]);
 
-  // Auto-match Pathao city when user changes District in the modal
+  // Auto-match Pathao city when user changes District in the modal (preserve saved city/zone on edit)
   useEffect(() => {
     if (!open || activeProvider !== 'pathao' || cities.length === 0) return;
+    if (editingParcel && Number(cityId) > 0 && Number(cityId) === (editingParcel.cityId || 0)) {
+      return;
+    }
     const matched = findMatchingCityId(recipientDistrict, cities);
     if (matched > 0 && String(matched) !== cityId) {
       setCityId(String(matched));
@@ -397,7 +455,20 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
     user.email,
   ]);
 
-  const handleDispatch = async (dispatchMode: 'api' | 'queued') => {
+  const handleRunPhoneCheck = async () => {
+    if (!recipientPhone.trim()) return;
+    setCheckingPhone(true);
+    try {
+      const res = await dbService.checkCourierPhoneScore(recipientPhone.trim(), targetBusinessId);
+      setPhoneCheck(res);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to check phone history.');
+    } finally {
+      setCheckingPhone(false);
+    }
+  };
+
+  const handleDispatch = async (dispatchMode: 'api' | 'queued', bypassFraudGate = false) => {
     setErrorMsg(null);
     const numericStoreId = Number(storeId) || 0;
     const selectedStore = stores.find((s) => s.store_id === numericStoreId);
@@ -444,6 +515,32 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       return;
     }
 
+    if (dispatchMode === 'api' && !bypassFraudGate) {
+      try {
+        setCheckingPhone(true);
+        const score = await dbService.checkCourierPhoneScore(
+          parsed.data.recipientPhone,
+          targetBusinessId
+        );
+        setPhoneCheck(score);
+        const gate = evaluatePhoneCourierGate(
+          score.successRate,
+          score.hasHistory,
+          fraudThreshold
+        );
+        if (gate.shouldWarn) {
+          setFraudGateWarning(score);
+          setCheckingPhone(false);
+          return;
+        }
+      } catch {
+        // Proceed if score lookup cannot complete
+      } finally {
+        setCheckingPhone(false);
+      }
+    }
+
+    setFraudGateWarning(null);
     setSubmitting(dispatchMode);
     try {
       const result = await dbService.dispatchPathaoParcel(user, parsed.data, {
@@ -640,15 +737,50 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
             placeholder="e.g. Nusrat Jahan"
           />
 
-          <Input
-            label={t.pathao.recipientPhoneLabel}
-            required
-            maxLength={20}
-            value={recipientPhone}
-            onChange={(e) => setRecipientPhone(e.target.value)}
-            placeholder="017XXXXXXXX"
-            className="font-mono"
-          />
+          <div className="space-y-1.5">
+            <div className="flex items-end gap-1.5">
+              <div className="flex-1 min-w-0">
+                <Input
+                  label={t.pathao.recipientPhoneLabel}
+                  required
+                  maxLength={20}
+                  value={recipientPhone}
+                  onChange={(e) => {
+                    setRecipientPhone(e.target.value);
+                    setPhoneCheck(null);
+                    setFraudGateWarning(null);
+                  }}
+                  placeholder="017XXXXXXXX"
+                  className="font-mono"
+                />
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                className="shrink-0 min-h-[38px]"
+                disabled={checkingPhone || recipientPhone.trim().length < 8}
+                onClick={() => void handleRunPhoneCheck()}
+                title={`Check phone ratio vs ${fraudThreshold}% gate`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                <span>{checkingPhone ? '...' : 'Check'}</span>
+              </Button>
+            </div>
+            {phoneCheck && (
+              <p
+                className={`text-[11px] font-mono ${
+                  phoneCheck.hasHistory && phoneCheck.successRate < fraudThreshold
+                    ? 'text-red-600 dark:text-red-400'
+                    : 'text-emerald-700 dark:text-[#4ade80]'
+                }`}
+              >
+                {phoneCheck.hasHistory
+                  ? `Score: ${phoneCheck.successRate}% (Gate ≥${fraudThreshold}%) · Delivered ${phoneCheck.deliveredCount}/${phoneCheck.totalOrders} · Returned/Fraud ${phoneCheck.returnedCount + phoneCheck.fraudCount}`
+                  : 'No prior return/fraud history found for this number.'}
+              </p>
+            )}
+          </div>
 
           <Select
             label={t.pathao.districtLabel}
@@ -813,6 +945,41 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
           />
         </div>
 
+        {fraudGateWarning && (
+          <div className="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 p-3.5 space-y-2.5 text-xs">
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="font-semibold text-amber-900 dark:text-amber-200">
+                  Phone Delivery Ratio Below {fraudThreshold}% Gate ({fraudGateWarning.successRate}%)
+                </p>
+                <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5">
+                  Delivered {fraudGateWarning.deliveredCount} of {fraudGateWarning.totalOrders} orders · Returned {fraudGateWarning.returnedCount} · Fraud/No-Call {fraudGateWarning.fraudCount}. Contact the buyer before confirming live dispatch.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setFraudGateWarning(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => void handleDispatch('api', true)}
+                disabled={Boolean(submitting)}
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Buyer Contacted — Send to Courier</span>
+              </Button>
+            </div>
+          </div>
+        )}
+
         <div className="pt-4 border-t border-zinc-200 dark:border-[#27272a] flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 sm:gap-3">
           <Button
             type="button"
@@ -844,7 +1011,7 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
               type="button"
               className="w-full sm:w-auto min-h-[44px] sm:min-h-0"
               onClick={() => handleDispatch('api')}
-              disabled={Boolean(submitting) || !canSendLive}
+              disabled={Boolean(submitting) || checkingPhone || !canSendLive}
               title={
                 !canSendLive
                   ? t.pathao.serverNotConfiguredTitle

@@ -13,6 +13,7 @@ import {
   ExpenseCategoryItem,
   PathaoParcel,
   PersonalLoan,
+  PhoneFraudCheckResult,
   Product,
   ProductPhoto,
   ProductStockLog,
@@ -21,6 +22,7 @@ import {
   UserDirectoryEntry,
   UserProfileData,
   UserSettings,
+  WebsiteIntegration,
 } from '../../types';
 import {
   BUSINESS_EXPENSE_CATEGORIES,
@@ -34,12 +36,14 @@ import {
   CustomerImportRowInput,
   CustomerReceiptFormValues,
   ExpenseFormValues,
+  ExpenseImportRowInput,
   PathaoParcelFormValues,
   PersonalLoanFormValues,
   ProductFormValues,
   ProductRestockFormValues,
   ReceiptTemplateFormValues,
   SettingsFormValues,
+  WebsiteIntegrationFormValues,
 } from '../validators/schemas';
 import { apiFetch, hydrateTimestamps } from './client';
 
@@ -138,6 +142,23 @@ export function getDefaultBusinessId(uid: string): string {
   return `biz_default_${uid}`;
 }
 
+export interface CourierParcelLookupResult {
+  consignmentId: string;
+  merchantOrderId: string;
+  orderStatus: string;
+  recipientName: string;
+  recipientPhone: string;
+  recipientAddress: string;
+  recipientDistrict: string;
+  recipientZone: string;
+  recipientArea: string;
+  amountToCollect: number;
+  deliveryFee: number;
+  itemQuantity: number;
+  itemWeight: number;
+  courierName: string;
+}
+
 interface WorkspaceSnapshot {
   settings: UserSettings | null;
   profile: UserProfileData | null;
@@ -152,6 +173,7 @@ interface WorkspaceSnapshot {
   personalLoans: PersonalLoan[];
   pathaoParcels: PathaoParcel[];
   courierIntegrations: CourierIntegration[];
+  websiteIntegrations: WebsiteIntegration[];
   customerReceipts: CustomerReceipt[];
   activityLogs: ActivityLog[];
 }
@@ -275,6 +297,12 @@ function sortCourierIntegrations(items: CourierIntegration[]): CourierIntegratio
   });
 }
 
+function sortWebsiteIntegrations(items: WebsiteIntegration[]): WebsiteIntegration[] {
+  return [...items].sort(
+    (a, b) => (b.updatedAt?.toMillis?.() || 0) - (a.updatedAt?.toMillis?.() || 0)
+  );
+}
+
 type Subscriber<K extends keyof WorkspaceSnapshot> = {
   uid: string;
   key: K;
@@ -381,6 +409,11 @@ export interface BusinessDataAdapter {
     existing?: Expense,
     businessId?: string
   ): Promise<string>;
+  importExpensesCsv(
+    user: AppUser,
+    rows: ExpenseImportRowInput[],
+    businessId?: string
+  ): Promise<number>;
   updateExpensePayment(user: AppUser, expense: Expense, nextPaidAmount: number): Promise<void>;
   deleteExpense(user: AppUser, expense: Expense): Promise<void>;
   fetchProductPhotos(productId: string, user: AppUser): Promise<ProductPhoto[]>;
@@ -420,7 +453,13 @@ export interface BusinessDataAdapter {
     user: AppUser,
     customer: Customer,
     orderStatus: CustomerOrderStatus,
-    bookedDate?: string
+    bookedDate?: string,
+    returnReason?: string
+  ): Promise<void>;
+  approveWebsiteOrder(
+    user: AppUser,
+    customer: Customer,
+    approvalStatus: 'approved' | 'rejected'
   ): Promise<void>;
   updateCustomerBookedDate(
     user: AppUser,
@@ -450,6 +489,11 @@ export interface BusinessDataAdapter {
     entries: BusinessPartnerFormValues[],
     businessId?: string
   ): Promise<string[]>;
+  updateBusinessPartnerPayment(
+    user: AppUser,
+    partner: BusinessPartner,
+    nextPaidAmount: number
+  ): Promise<void>;
   deleteBusinessPartner(user: AppUser, partner: BusinessPartner): Promise<void>;
   subscribePersonalLoans(
     user: AppUser,
@@ -483,6 +527,35 @@ export interface BusinessDataAdapter {
     clearSecrets?: boolean
   ): Promise<CourierIntegration>;
   deleteCourierIntegration(user: AppUser, integration: CourierIntegration): Promise<void>;
+  subscribeWebsiteIntegrations(
+    user: AppUser,
+    onData: (integrations: WebsiteIntegration[]) => void,
+    onError: (err: Error) => void
+  ): () => void;
+  saveWebsiteIntegration(
+    user: AppUser,
+    values: WebsiteIntegrationFormValues,
+    existing?: WebsiteIntegration
+  ): Promise<{ integration: WebsiteIntegration; webhookSecretOnce?: string }>;
+  rotateWebsiteSecret(
+    user: AppUser,
+    integration: WebsiteIntegration
+  ): Promise<{ webhookSecretOnce: string }>;
+  simulateWebsiteOrder(
+    user: AppUser,
+    integration: WebsiteIntegration,
+    sample?: {
+      customerName?: string;
+      phone?: string;
+      productName?: string;
+      quantity?: number;
+      unitPrice?: number;
+      deliveryCharge?: number;
+      address?: string;
+      district?: string;
+    }
+  ): Promise<string>;
+  deleteWebsiteIntegration(user: AppUser, integration: WebsiteIntegration): Promise<void>;
   fetchCourierStatus(ctx?: PathaoMerchantContext): Promise<CourierStatusResponse>;
   testCourierIntegration(payload: {
     integrationId?: string;
@@ -501,6 +574,12 @@ export interface BusinessDataAdapter {
   fetchPathaoCities(ctx?: PathaoMerchantContext): Promise<PathaoCityOption[]>;
   fetchPathaoZones(cityId: number, ctx?: PathaoMerchantContext): Promise<PathaoZoneOption[]>;
   fetchPathaoAreas(zoneId: number, ctx?: PathaoMerchantContext): Promise<PathaoAreaOption[]>;
+  checkCourierPhoneScore(phone: string, businessId?: string): Promise<PhoneFraudCheckResult>;
+  lookupCourierParcel(params: {
+    consignmentId?: string;
+    merchantOrderId?: string;
+    customerId?: string;
+  }): Promise<CourierParcelLookupResult>;
   dispatchPathaoParcel(
     user: AppUser,
     values: PathaoParcelFormValues,
@@ -512,6 +591,7 @@ export interface BusinessDataAdapter {
   ): Promise<string>;
   deletePathaoParcel(user: AppUser, parcel: PathaoParcel): Promise<void>;
   saveSettings(user: AppUser, values: SettingsFormValues, hasExisting: boolean): Promise<void>;
+  updateFraudThreshold(user: AppUser, fraudThresholdPercent: number): Promise<UserSettings>;
   subscribeReceiptTemplate(
     user: AppUser,
     onData: (template: ReceiptTemplate | null) => void,
@@ -583,6 +663,9 @@ function normalizeWorkspace(raw: Record<string, unknown>): WorkspaceSnapshot {
     pathaoParcels: sortParcels(Array.isArray(hydrated.pathaoParcels) ? hydrated.pathaoParcels : []),
     courierIntegrations: sortCourierIntegrations(
       Array.isArray(hydrated.courierIntegrations) ? hydrated.courierIntegrations : []
+    ),
+    websiteIntegrations: sortWebsiteIntegrations(
+      Array.isArray(hydrated.websiteIntegrations) ? hydrated.websiteIntegrations : []
     ),
     customerReceipts: sortReceipts(
       Array.isArray(hydrated.customerReceipts) ? hydrated.customerReceipts : []
@@ -657,6 +740,9 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
       ...(partial.courierIntegrations !== undefined
         ? { courierIntegrations: sortCourierIntegrations(partial.courierIntegrations) }
         : {}),
+      ...(partial.websiteIntegrations !== undefined
+        ? { websiteIntegrations: sortWebsiteIntegrations(partial.websiteIntegrations) }
+        : {}),
       ...(partial.customerReceipts !== undefined
         ? { customerReceipts: sortReceipts(partial.customerReceipts) }
         : {}),
@@ -714,6 +800,7 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
         'personalLoans',
         'pathaoParcels',
         'courierIntegrations',
+        'websiteIntegrations',
         'customerReceipts',
         'activityLogs',
       ]);
@@ -778,6 +865,7 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
       'personalLoans',
       'pathaoParcels',
       'courierIntegrations',
+      'websiteIntegrations',
       'customerReceipts',
       'activityLogs',
     ]);
@@ -1012,6 +1100,30 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
     return hydrated.expenseId;
   }
 
+  async importExpensesCsv(
+    user: AppUser,
+    rows: ExpenseImportRowInput[],
+    businessId?: string
+  ): Promise<number> {
+    const res = await apiFetch<{
+      importedCount: number;
+      expenses: Expense[];
+      activityLogs: ActivityLog[];
+    }>('/api/expenses/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        businessId,
+        rows,
+      }),
+    });
+    const hydrated = hydrateTimestamps(res);
+    this.patchWorkspace(user.uid, {
+      expenses: hydrated.expenses,
+      activityLogs: hydrated.activityLogs,
+    });
+    return hydrated.importedCount;
+  }
+
   async updateExpensePayment(
     user: AppUser,
     expense: Expense,
@@ -1063,6 +1175,7 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
       productId: string;
       products: Product[];
       productStockLogs?: ProductStockLog[];
+      expenses?: Expense[];
       activityLogs: ActivityLog[];
     }>('/api/products/save', {
       method: 'POST',
@@ -1078,6 +1191,7 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
     this.patchWorkspace(user.uid, {
       products: hydrated.products,
       ...(hydrated.productStockLogs ? { productStockLogs: hydrated.productStockLogs } : {}),
+      ...(hydrated.expenses ? { expenses: hydrated.expenses } : {}),
       activityLogs: hydrated.activityLogs,
     });
     return hydrated.productId;
@@ -1112,6 +1226,7 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
     const res = await apiFetch<{
       products: Product[];
       productStockLogs?: ProductStockLog[];
+      expenses?: Expense[];
       activityLogs: ActivityLog[];
     }>(`/api/products/${encodeURIComponent(product.id)}/restock`, {
       method: 'POST',
@@ -1121,6 +1236,7 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
     this.patchWorkspace(user.uid, {
       products: hydrated.products,
       ...(hydrated.productStockLogs ? { productStockLogs: hydrated.productStockLogs } : {}),
+      ...(hydrated.expenses ? { expenses: hydrated.expenses } : {}),
       activityLogs: hydrated.activityLogs,
     });
   }
@@ -1215,7 +1331,8 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
     user: AppUser,
     customer: Customer,
     orderStatus: CustomerOrderStatus,
-    bookedDate?: string
+    bookedDate?: string,
+    returnReason?: string
   ): Promise<void> {
     const res = await apiFetch<{
       customers: Customer[];
@@ -1224,7 +1341,30 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
       activityLogs: ActivityLog[];
     }>(`/api/customers/${encodeURIComponent(customer.id)}/status`, {
       method: 'PATCH',
-      body: JSON.stringify({ orderStatus, bookedDate }),
+      body: JSON.stringify({ orderStatus, bookedDate, returnReason }),
+    });
+    const hydrated = hydrateTimestamps(res);
+    this.patchWorkspace(user.uid, {
+      customers: hydrated.customers,
+      ...(hydrated.products ? { products: hydrated.products } : {}),
+      ...(hydrated.productStockLogs ? { productStockLogs: hydrated.productStockLogs } : {}),
+      activityLogs: hydrated.activityLogs,
+    });
+  }
+
+  async approveWebsiteOrder(
+    user: AppUser,
+    customer: Customer,
+    approvalStatus: 'approved' | 'rejected'
+  ): Promise<void> {
+    const res = await apiFetch<{
+      customers: Customer[];
+      products?: Product[];
+      productStockLogs?: ProductStockLog[];
+      activityLogs: ActivityLog[];
+    }>(`/api/customers/${encodeURIComponent(customer.id)}/approval`, {
+      method: 'PATCH',
+      body: JSON.stringify({ approvalStatus }),
     });
     const hydrated = hydrateTimestamps(res);
     this.patchWorkspace(user.uid, {
@@ -1344,6 +1484,25 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
       activityLogs: hydrated.activityLogs,
     });
     return hydrated.partnerIds;
+  }
+
+  async updateBusinessPartnerPayment(
+    user: AppUser,
+    partner: BusinessPartner,
+    nextPaidAmount: number
+  ): Promise<void> {
+    const res = await apiFetch<{
+      businessPartners: BusinessPartner[];
+      activityLogs: ActivityLog[];
+    }>(`/api/partners/${encodeURIComponent(partner.id)}/payment`, {
+      method: 'PATCH',
+      body: JSON.stringify({ nextPaidAmount }),
+    });
+    const hydrated = hydrateTimestamps(res);
+    this.patchWorkspace(user.uid, {
+      businessPartners: hydrated.businessPartners,
+      activityLogs: hydrated.activityLogs,
+    });
   }
 
   async deleteBusinessPartner(user: AppUser, partner: BusinessPartner): Promise<void> {
@@ -1475,6 +1634,104 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
     });
   }
 
+  subscribeWebsiteIntegrations = (
+    user: AppUser,
+    onData: (integrations: WebsiteIntegration[]) => void,
+    onError: (err: Error) => void
+  ) => this.subscribeSlice(user, 'websiteIntegrations', onData, onError);
+
+  async saveWebsiteIntegration(
+    user: AppUser,
+    values: WebsiteIntegrationFormValues,
+    existing?: WebsiteIntegration
+  ): Promise<{ integration: WebsiteIntegration; webhookSecretOnce?: string }> {
+    const res = await apiFetch<{
+      integrationId?: string;
+      integration?: WebsiteIntegration;
+      webhookSecretOnce?: string;
+      websiteIntegrations: WebsiteIntegration[];
+    }>('/api/website-integrations/save', {
+      method: 'POST',
+      body: JSON.stringify({
+        existingId: existing?.id,
+        values,
+      }),
+    });
+    const hydrated = hydrateTimestamps(res);
+    this.patchWorkspace(user.uid, {
+      websiteIntegrations: hydrated.websiteIntegrations,
+    });
+    return {
+      integration:
+        hydrated.integration ||
+        hydrated.websiteIntegrations.find((w) => w.id === hydrated.integrationId) ||
+        hydrated.websiteIntegrations[0],
+      ...(hydrated.webhookSecretOnce ? { webhookSecretOnce: hydrated.webhookSecretOnce } : {}),
+    };
+  }
+
+  async rotateWebsiteSecret(
+    user: AppUser,
+    integration: WebsiteIntegration
+  ): Promise<{ webhookSecretOnce: string }> {
+    const res = await apiFetch<{
+      webhookSecretOnce: string;
+      websiteIntegrations: WebsiteIntegration[];
+    }>(`/api/website-integrations/${encodeURIComponent(integration.id)}/rotate-secret`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    const hydrated = hydrateTimestamps(res);
+    this.patchWorkspace(user.uid, {
+      websiteIntegrations: hydrated.websiteIntegrations,
+    });
+    return { webhookSecretOnce: hydrated.webhookSecretOnce };
+  }
+
+  async simulateWebsiteOrder(
+    user: AppUser,
+    integration: WebsiteIntegration,
+    sample?: {
+      customerName?: string;
+      phone?: string;
+      productName?: string;
+      quantity?: number;
+      unitPrice?: number;
+      deliveryCharge?: number;
+      address?: string;
+      district?: string;
+    }
+  ): Promise<string> {
+    const res = await apiFetch<{
+      customerId: string;
+      customers: Customer[];
+      activityLogs: ActivityLog[];
+    }>(`/api/website-integrations/${encodeURIComponent(integration.id)}/simulate-order`, {
+      method: 'POST',
+      body: JSON.stringify(sample || {}),
+    });
+    const hydrated = hydrateTimestamps(res);
+    this.patchWorkspace(user.uid, {
+      customers: hydrated.customers,
+      activityLogs: hydrated.activityLogs,
+    });
+    return hydrated.customerId;
+  }
+
+  async deleteWebsiteIntegration(
+    user: AppUser,
+    integration: WebsiteIntegration
+  ): Promise<void> {
+    const res = await apiFetch<{ websiteIntegrations: WebsiteIntegration[] }>(
+      `/api/website-integrations/${encodeURIComponent(integration.id)}`,
+      { method: 'DELETE' }
+    );
+    const hydrated = hydrateTimestamps(res);
+    this.patchWorkspace(user.uid, {
+      websiteIntegrations: hydrated.websiteIntegrations,
+    });
+  }
+
   async fetchCourierStatus(ctx?: PathaoMerchantContext): Promise<CourierStatusResponse> {
     const params = ctx?.integrationId
       ? `?integrationId=${encodeURIComponent(ctx.integrationId)}`
@@ -1567,6 +1824,30 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
       }
     );
     return Array.isArray(data.areas) ? data.areas : [];
+  }
+
+  async checkCourierPhoneScore(
+    phone: string,
+    businessId?: string
+  ): Promise<PhoneFraudCheckResult> {
+    return apiFetch<PhoneFraudCheckResult>('/api/courier/check-phone', {
+      method: 'POST',
+      body: JSON.stringify({ phone, businessId }),
+    });
+  }
+
+  async lookupCourierParcel(params: {
+    consignmentId?: string;
+    merchantOrderId?: string;
+    customerId?: string;
+  }): Promise<CourierParcelLookupResult> {
+    const q = new URLSearchParams();
+    if (params.consignmentId) q.set('consignmentId', params.consignmentId);
+    if (params.merchantOrderId) q.set('merchantOrderId', params.merchantOrderId);
+    if (params.customerId) q.set('customerId', params.customerId);
+    return apiFetch<CourierParcelLookupResult>(`/api/courier/parcel-lookup?${q.toString()}`, {
+      method: 'GET',
+    });
   }
 
   async dispatchPathaoParcel(
@@ -1758,6 +2039,19 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
     });
     const hydrated = hydrateTimestamps(res);
     this.patchWorkspace(user.uid, { settings: hydrated.settings });
+  }
+
+  async updateFraudThreshold(
+    user: AppUser,
+    fraudThresholdPercent: number
+  ): Promise<UserSettings> {
+    const res = await apiFetch<{ settings: UserSettings }>('/api/settings/fraud-threshold', {
+      method: 'PATCH',
+      body: JSON.stringify({ fraudThresholdPercent }),
+    });
+    const hydrated = hydrateTimestamps(res);
+    this.patchWorkspace(user.uid, { settings: hydrated.settings });
+    return hydrated.settings;
   }
 
   subscribeReceiptTemplate = (

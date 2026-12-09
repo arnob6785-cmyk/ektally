@@ -129,6 +129,7 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
   const [dueAmount, setDueAmount] = useState('');
   const [bookedDate, setBookedDate] = useState('');
   const [orderDetails, setOrderDetails] = useState('');
+  const [returnReason, setReturnReason] = useState('');
   const [orderStatus, setOrderStatus] = useState<CustomerOrderStatus>('pending');
   const [notes, setNotes] = useState('');
   const [recordAsNewOrder, setRecordAsNewOrder] = useState(false);
@@ -236,6 +237,7 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
       );
       setBookedDate(editingCustomer.bookedDate || '');
       setOrderDetails(editingCustomer.orderDetails || '');
+      setReturnReason(editingCustomer.returnReason || '');
       setOrderStatus(normalizeCustomerOrderStatus(editingCustomer.orderStatus));
       setNotes(editingCustomer.notes);
     } else {
@@ -260,6 +262,7 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
       setDueAmount('');
       setBookedDate('');
       setOrderDetails('');
+      setReturnReason('');
       setOrderStatus('pending');
       setNotes('');
     }
@@ -642,7 +645,11 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
       dueAmount: dueAmount === '' ? 0 : dueAmount,
       bookedDate: orderStatus === 'booked' ? bookedDate || getTodayDhakaDate() : bookedDate,
       orderDetails,
+      returnReason: isCustomerReturnedStatus(orderStatus) ? returnReason.trim() : returnReason.trim(),
       orderStatus: normalizeCustomerOrderStatus(orderStatus),
+      source: editingCustomer?.source || 'manual',
+      approvalStatus: editingCustomer?.approvalStatus || 'approved',
+      externalOrderId: editingCustomer?.externalOrderId || '',
       notes,
     });
 
@@ -663,8 +670,13 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
       );
 
       if (sendToPathao && onSavedAndSendPathao) {
-        const isReturned = isCustomerReturnedStatus(parsed.data.orderStatus);
-        const orderProductRevenue = isReturned ? 0 : resolvedProductNet;
+        const normalizedSavedStatus = normalizeCustomerOrderStatus(parsed.data.orderStatus);
+        const orderProductRevenue =
+          normalizedSavedStatus === 'unpaid_return' || normalizedSavedStatus === 'no_call'
+            ? -Math.max(0, parsed.data.deliveryCharge)
+            : normalizedSavedStatus === 'paid_return'
+            ? 0
+            : resolvedProductNet;
         const customerSnapshot: Customer = {
           id: savedId,
           userId: user.uid,
@@ -694,7 +706,11 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
           dueAmount: parsed.data.dueAmount,
           bookedDate: parsed.data.bookedDate,
           orderDetails: parsed.data.orderDetails,
-          orderStatus: normalizeCustomerOrderStatus(parsed.data.orderStatus),
+          returnReason: parsed.data.returnReason,
+          orderStatus: normalizedSavedStatus,
+          source: parsed.data.source,
+          approvalStatus: parsed.data.approvalStatus,
+          externalOrderId: parsed.data.externalOrderId,
           notes: parsed.data.notes,
           totalOrders: editingCustomer ? editingCustomer.totalOrders || 1 : 1,
           totalSpent: orderProductRevenue,
@@ -1254,9 +1270,20 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                         {t.customers.deliveryExcludedNote}
                       </span>
                     </div>
-                    <span className="font-mono tabular-nums font-bold text-sm text-emerald-700 dark:text-[#4ade80]">
-                      {isCustomerReturnedStatus(orderStatus)
-                        ? '৳0 (Returned/Fraud)'
+                    <span
+                      className={`font-mono tabular-nums font-bold text-sm ${
+                        (orderStatus === 'unpaid_return' || orderStatus === 'no_call') &&
+                        numericDeliveryCharge > 0
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-emerald-700 dark:text-[#4ade80]'
+                      }`}
+                    >
+                      {orderStatus === 'unpaid_return' || orderStatus === 'no_call'
+                        ? numericDeliveryCharge > 0
+                          ? `-${formatMoney(numericDeliveryCharge, 'BDT')} (Return Delivery Deduction)`
+                          : '৳0 (Returned/Fraud)'
+                        : orderStatus === 'paid_return'
+                        ? '৳0 (Paid Return)'
                         : formatMoney(effectiveProductRevenue, 'BDT')}
                     </span>
                   </div>
@@ -1380,6 +1407,26 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                       value={bookedDate || getTodayDhakaDate()}
                       onChange={(e) => setBookedDate(e.target.value)}
                       className="font-mono"
+                    />
+                  </div>
+                )}
+
+                {isCustomerReturnedStatus(orderStatus) && (
+                  <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 space-y-1.5">
+                    <label
+                      htmlFor="customer-return-reason"
+                      className="block text-xs font-medium text-red-700 dark:text-red-300"
+                    >
+                      Return / Fraud Reason
+                    </label>
+                    <textarea
+                      id="customer-return-reason"
+                      rows={2}
+                      maxLength={500}
+                      value={returnReason}
+                      onChange={(e) => setReturnReason(e.target.value)}
+                      placeholder="Why was it returned or unreachable? e.g., Wrong size, customer refused call, damaged..."
+                      className="w-full min-w-0 px-3 py-2 text-base sm:text-sm bg-white dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-red-300 dark:border-red-500/40 rounded-lg placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-red-500"
                     />
                   </div>
                 )}

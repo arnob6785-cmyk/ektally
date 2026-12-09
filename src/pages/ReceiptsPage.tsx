@@ -15,7 +15,9 @@ import {
   RotateCcw,
   Save,
   Search,
+  Tag,
   Trash2,
+  Truck,
 } from 'lucide-react';
 import { DashboardShell } from '../components/layout/DashboardShell';
 import { ReceiptPreview } from '../components/receipts/ReceiptPreview';
@@ -37,12 +39,15 @@ import {
   BD_COURIERS,
   BD_DISTRICTS,
   cn,
+  COURIER_PROVIDER_LABELS,
   EKTALLY_LOGO_URL,
   formatMoney,
   generateReceiptNumber,
   getCustomerOrderItems,
   getNowDhakaDateTime,
   isEkTallyLogo,
+  isValidBdPhone,
+  normalizeBdPhone,
   normalizeCustomerOrderStatus,
   RECEIPT_PAYMENT_METHODS,
 } from '../lib/utils';
@@ -56,6 +61,7 @@ import {
   Customer,
   CustomerReceipt,
   DeliveryZone,
+  PathaoParcel,
   ReceiptFontSizeScale,
   ReceiptLineItem,
   ReceiptLogoPosition,
@@ -68,6 +74,25 @@ import {
 } from '../types';
 
 type StudioTab = 'brand' | 'customer' | 'items';
+
+const PAPER_FORMAT_LABELS: Record<ReceiptPaperStyle, string> = {
+  a4_clean: 'A4 Clean Sheet',
+  a5_half: 'A5 Half Sheet',
+  pos_thermal: 'POS 80mm Thermal',
+  thermal_58mm: '58mm Mini Thermal',
+  sticker_4x6: '4×6" Shipping Sticker',
+  sticker_3x2: '3×2" Box Sticker',
+  dark_luxury: 'Dark Sheet (A4)',
+};
+
+const TEXT_STYLE_OPTIONS: Array<{ value: ReceiptTextStyle; label: string }> = [
+  { value: 'modern_sans', label: 'Modern Sans' },
+  { value: 'classic_serif', label: 'Classic Serif' },
+  { value: 'mono_thermal', label: 'Monospace Thermal' },
+  { value: 'editorial_display', label: 'Editorial Display Serif' },
+  { value: 'compact_grotesk', label: 'Compact Grotesk' },
+  { value: 'bangla_clean', label: 'Bangla Clean (Noto)' },
+];
 
 const ACCENT_PRESETS = [
   { label: 'Emerald Mint', hex: '#16a34a' },
@@ -159,7 +184,7 @@ function buildInitialDraft(
     customerAddress: '',
     customerDistrict: 'Dhaka',
     deliveryZone: 'inside_dhaka',
-    courierName: 'Steadfast Courier',
+    courierName: 'Pathao Courier',
     items,
     currency,
     subtotal: totals.subtotal,
@@ -171,6 +196,13 @@ function buildInitialDraft(
     paidAmount: 0,
     dueAmount: totals.dueAmount,
     footerNote: DEFAULT_FOOTER,
+    isCourierSticker: false,
+    pathaoConsignmentId: '',
+    pathaoOrderId: '',
+    recipientZone: '',
+    recipientArea: '',
+    itemQuantity: 1,
+    itemWeight: 0.5,
   };
 }
 
@@ -215,6 +247,8 @@ export const ReceiptsPage: React.FC = () => {
   const [templateHydrated, setTemplateHydrated] = useState(false);
 
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
+  const [loadedFromCustomerOrder, setLoadedFromCustomerOrder] = useState(false);
+  const [pullingPathao, setPullingPathao] = useState(false);
   const [selectedProductId, setSelectedProductId] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -230,34 +264,74 @@ export const ReceiptsPage: React.FC = () => {
 
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Pre-fill customer & order details if navigated from CustomersPage
+  // Pre-fill customer, order items & Pathao parcel details if navigated from CustomersPage
   useEffect(() => {
-    const incoming = (location.state as { customer?: Customer } | null)?.customer;
+    const stateObj = location.state as {
+      customer?: Customer;
+      parcel?: PathaoParcel | null;
+    } | null;
+    const incoming = stateObj?.customer;
+    const incomingParcel = stateObj?.parcel || null;
     if (!incoming) return;
+
     setSelectedCustomerId(incoming.id);
+    setLoadedFromCustomerOrder(true);
+    setEditingReceipt(undefined);
+
     setDraft((prev) => {
       const orderItems = getCustomerOrderItems(incoming);
-      const nextItems: ReceiptLineItem[] =
-        orderItems.length > 0
-          ? orderItems.map((it) => {
-              const label = it.productSize?.trim()
-                ? `${it.productName?.trim() || 'Product'} (${it.productSize.trim()})`
-                : it.productName?.trim() || 'Product';
-              const qty = Math.max(1, it.quantity || 1);
-              const unitPrice = Math.max(0, it.unitPrice || 0);
-              return {
-                name: label.slice(0, 160),
-                sku: '',
-                qty,
-                unitPrice,
-                total: Math.round(qty * unitPrice * 100) / 100,
-              };
-            })
-          : prev.items;
+      let nextItems: ReceiptLineItem[];
+      if (orderItems.length > 0) {
+        nextItems = orderItems.map((it) => {
+          const baseName = it.productName?.trim() || 'Product';
+          const detailParts = [it.productColor?.trim(), it.productSize?.trim()]
+            .filter(Boolean)
+            .join('/');
+          const label = detailParts ? `${baseName} (${detailParts})` : baseName;
+          const qty = Math.max(1, Number(it.quantity) || 1);
+          const unitPrice = Math.max(0, Number(it.unitPrice) || 0);
+          return {
+            name: label.slice(0, 160),
+            sku: '',
+            qty,
+            unitPrice,
+            total: Math.round(qty * unitPrice * 100) / 100,
+          };
+        });
+      } else {
+        const qty = Math.max(1, Number(incoming.quantity) || 1);
+        const rawGross =
+          Number(incoming.amountToCollect) || Number(incoming.totalSpent) || 0;
+        const deliv = Math.max(0, Number(incoming.deliveryCharge) || 0);
+        const netTotal = Math.max(
+          0,
+          Number(incoming.unitPrice) > 0
+            ? Math.round(Number(incoming.unitPrice) * qty * 100) / 100
+            : Math.max(0, Math.round((rawGross - deliv) * 100) / 100)
+        );
+        const unitPrice = Math.round((netTotal / qty) * 100) / 100;
+        const fallbackName =
+          incoming.orderDetails?.trim() ||
+          incoming.productName?.trim() ||
+          (incoming.serialNumber ? `Order #${incoming.serialNumber}` : 'Customer Order');
+        nextItems = [
+          {
+            name: fallbackName.slice(0, 160),
+            sku: incoming.merchantOrderId || '',
+            qty,
+            unitPrice,
+            total: Math.round(qty * unitPrice * 100) / 100,
+          },
+        ];
+      }
+
       const nextDeliveryCharge =
         incoming.deliveryCharge !== undefined
-          ? Math.max(0, incoming.deliveryCharge)
+          ? Math.max(0, Number(incoming.deliveryCharge) || 0)
+          : incomingParcel?.deliveryFee !== undefined
+          ? Math.max(0, Number(incomingParcel.deliveryFee) || 0)
           : prev.deliveryCharge;
+
       const subtotalGuess = nextItems.reduce((sum, it) => sum + it.total, 0);
       const roughTotal = Math.max(
         0,
@@ -275,7 +349,7 @@ export const ReceiptsPage: React.FC = () => {
           : normalizedIncomingStatus === 'paid_delivered'
           ? roughTotal
           : 0
-        : prev.paidAmount;
+        : 0;
 
       const totals = computeTotals(
         nextItems,
@@ -289,15 +363,40 @@ export const ReceiptsPage: React.FC = () => {
         incoming.numberOption === 'Nagad' ||
         incoming.numberOption === 'Rocket'
           ? incoming.numberOption
-          : prev.paymentMethod;
+          : resolvedIncomingPaid >= totals.grandTotal && totals.grandTotal > 0
+          ? 'Cash'
+          : 'Cash on Delivery';
+
+      const district = (incoming.district || 'Dhaka').trim() || 'Dhaka';
+      const isDhaka =
+        district.toLowerCase() === 'dhaka' || district.toLowerCase() === 'savar';
+      const totalQty =
+        incomingParcel?.itemQuantity ||
+        nextItems.reduce((sum, it) => sum + (Number(it.qty) || 1), 0) ||
+        1;
+      const courierLabel = incomingParcel
+        ? COURIER_PROVIDER_LABELS[incomingParcel.courierProvider || 'pathao'] ||
+          'Pathao Courier'
+        : prev.courierName || 'Pathao Courier';
+
+      const cleanPhone = incoming.phone
+        ? isValidBdPhone(incoming.phone)
+          ? normalizeBdPhone(incoming.phone)
+          : incoming.phone.trim()
+        : '';
 
       return {
         ...prev,
-        customerName: incoming.name,
-        customerPhone: incoming.phone,
-        customerEmail: incoming.email,
-        customerDistrict: incoming.district || 'Dhaka',
-        customerAddress: incoming.address,
+        receiptNumber: incoming.serialNumber
+          ? `SL-${String(incoming.serialNumber).padStart(4, '0')}`
+          : generateReceiptNumber(),
+        customerName: incoming.name || 'Customer',
+        customerPhone: cleanPhone,
+        customerEmail: incoming.email || '',
+        customerDistrict: district,
+        customerAddress: incoming.address || '',
+        deliveryZone: isDhaka ? 'inside_dhaka' : 'outside_dhaka',
+        courierName: courierLabel || 'Pathao Courier',
         paymentMethod: mappedPayment,
         deliveryCharge: nextDeliveryCharge,
         paidAmount: resolvedIncomingPaid,
@@ -307,16 +406,31 @@ export const ReceiptsPage: React.FC = () => {
         grandTotal: totals.grandTotal,
         dueAmount: totals.dueAmount,
         status:
-          hasPaidOrDueMeta
-            ? totals.dueAmount <= 0.001 && totals.grandTotal > 0
-              ? 'paid'
-              : resolvedIncomingPaid > 0
-              ? 'partial'
-              : 'unpaid'
-            : prev.status,
+          totals.dueAmount <= 0.001 && totals.grandTotal > 0
+            ? 'paid'
+            : resolvedIncomingPaid > 0
+            ? 'partial'
+            : 'cod',
+        pathaoConsignmentId: incomingParcel?.consignmentId || '',
+        pathaoOrderId:
+          incomingParcel?.merchantOrderId ||
+          incoming.merchantOrderId ||
+          (incoming.serialNumber ? `SL-${incoming.serialNumber}` : ''),
+        recipientZone:
+          incoming.zone ||
+          (incomingParcel?.zoneId ? `Zone ${incomingParcel.zoneId}` : ''),
+        recipientArea:
+          incoming.area ||
+          (incomingParcel?.areaId ? `Area ${incomingParcel.areaId}` : ''),
+        itemQuantity: totalQty,
+        itemWeight: incomingParcel?.itemWeight || incoming.itemWeight || 0.5,
       };
     });
     setActiveTab('customer');
+    setFeedback({
+      type: 'success',
+      text: `Loaded order details for ${incoming.name}. Preview ready for PDF, PNG, or Shipping Sticker print.`,
+    });
   }, [location.state]);
 
   // Hydrate business settings & saved brand template once on initial load
@@ -398,6 +512,7 @@ export const ReceiptsPage: React.FC = () => {
 
   const handleSelectSavedCustomer = (custId: string) => {
     setSelectedCustomerId(custId);
+    setLoadedFromCustomerOrder(false);
     if (!custId) return;
     const cust = customers.find((c) => c.id === custId);
     if (!cust) return;
@@ -412,24 +527,47 @@ export const ReceiptsPage: React.FC = () => {
         : 130;
 
     const custItems = getCustomerOrderItems(cust);
-    const mappedItems: ReceiptLineItem[] | undefined =
-      custItems.length > 0
-        ? custItems.map((it) => {
-            const label = it.productSize?.trim()
-              ? `${it.productName?.trim() || 'Product'} (${it.productSize.trim()})`
-              : it.productName?.trim() || 'Product';
-            const qty = Math.max(1, it.quantity || 1);
-            const unitPrice = Math.max(0, it.unitPrice || 0);
-            return {
-              name: label.slice(0, 160),
-              sku: '',
-              qty,
-              unitPrice,
-              total: Math.round(qty * unitPrice * 100) / 100,
-            };
-          })
-        : undefined;
+    let mappedItems: ReceiptLineItem[];
+    if (custItems.length > 0) {
+      mappedItems = custItems.map((it) => {
+        const label = it.productSize?.trim()
+          ? `${it.productName?.trim() || 'Product'} (${it.productSize.trim()})`
+          : it.productName?.trim() || 'Product';
+        const qty = Math.max(1, it.quantity || 1);
+        const unitPrice = Math.max(0, it.unitPrice || 0);
+        return {
+          name: label.slice(0, 160),
+          sku: '',
+          qty,
+          unitPrice,
+          total: Math.round(qty * unitPrice * 100) / 100,
+        };
+      });
+    } else {
+      const qty = Math.max(1, Number(cust.quantity) || 1);
+      const rawGross = Number(cust.amountToCollect) || Number(cust.totalSpent) || 0;
+      const netTotal = Math.max(
+        0,
+        Number(cust.unitPrice) > 0
+          ? Math.round(Number(cust.unitPrice) * qty * 100) / 100
+          : Math.max(0, Math.round((rawGross - charge) * 100) / 100)
+      );
+      const unitPrice = Math.round((netTotal / qty) * 100) / 100;
+      mappedItems = [
+        {
+          name: (cust.orderDetails?.trim() || cust.productName?.trim() || 'Customer Order').slice(
+            0,
+            160
+          ),
+          sku: cust.merchantOrderId || '',
+          qty,
+          unitPrice,
+          total: Math.round(qty * unitPrice * 100) / 100,
+        },
+      ];
+    }
 
+    const totalQty = mappedItems.reduce((sum, it) => sum + (Number(it.qty) || 1), 0) || 1;
     updateDraftWithTotals((prev) => ({
       ...prev,
       customerName: cust.name,
@@ -439,7 +577,12 @@ export const ReceiptsPage: React.FC = () => {
       customerAddress: cust.address,
       deliveryZone: zone,
       deliveryCharge: charge,
-      ...(mappedItems ? { items: mappedItems } : {}),
+      items: mappedItems,
+      recipientZone: cust.zone || prev.recipientZone,
+      recipientArea: cust.area || prev.recipientArea,
+      pathaoOrderId: cust.merchantOrderId || (cust.serialNumber ? `SL-${cust.serialNumber}` : prev.pathaoOrderId),
+      itemQuantity: totalQty,
+      itemWeight: cust.itemWeight || prev.itemWeight || 0.5,
     }));
   };
 
@@ -579,6 +722,102 @@ export const ReceiptsPage: React.FC = () => {
     }
   };
 
+  const handlePullPathaoInfo = async () => {
+    if (!user) return;
+    const consignmentId = draft.pathaoConsignmentId.trim();
+    const merchantOrderId = draft.pathaoOrderId.trim();
+    const customerId = selectedCustomerId || undefined;
+    if (!consignmentId && !merchantOrderId && !customerId) {
+      setFeedback({
+        type: 'error',
+        text: 'Enter a Pathao Consignment ID or Order ID (or select a customer) first.',
+      });
+      return;
+    }
+
+    setPullingPathao(true);
+    setFeedback(null);
+    try {
+      const info = await dbService.lookupCourierParcel({
+        consignmentId: consignmentId || undefined,
+        merchantOrderId: merchantOrderId || undefined,
+        customerId,
+      });
+
+      setDraft((prev) => {
+        const nextDelivery =
+          info.deliveryFee > 0 ? info.deliveryFee : prev.deliveryCharge;
+        const targetTotal =
+          info.amountToCollect > 0 ? info.amountToCollect : prev.grandTotal;
+        const productSubtotal = Math.max(
+          0,
+          Math.round((targetTotal - nextDelivery + prev.discountAmount) * 100) / 100
+        );
+        const qty = Math.max(1, info.itemQuantity || prev.itemQuantity || 1);
+        const shouldReplaceDemoItem =
+          prev.items.length === 1 &&
+          prev.items[0].name === 'Signature Product' &&
+          prev.items[0].sku === 'BD-ITEM-01';
+        const nextItems =
+          shouldReplaceDemoItem && productSubtotal > 0
+            ? [
+                {
+                  name: 'Pathao Parcel Order',
+                  sku: info.merchantOrderId || '',
+                  qty,
+                  unitPrice: Math.round((productSubtotal / qty) * 100) / 100,
+                  total: productSubtotal,
+                },
+              ]
+            : prev.items;
+        const totals = computeTotals(
+          nextItems,
+          nextDelivery,
+          prev.discountAmount,
+          prev.vatPercent,
+          prev.paidAmount
+        );
+        const cleanPhone = info.recipientPhone
+          ? isValidBdPhone(info.recipientPhone)
+            ? normalizeBdPhone(info.recipientPhone)
+            : prev.customerPhone
+          : prev.customerPhone;
+        const isDhaka = (info.recipientDistrict || 'Dhaka').toLowerCase() === 'dhaka';
+
+        return {
+          ...prev,
+          customerName: info.recipientName || prev.customerName,
+          customerPhone: cleanPhone,
+          customerAddress: info.recipientAddress || prev.customerAddress,
+          customerDistrict: info.recipientDistrict || prev.customerDistrict,
+          deliveryZone: isDhaka ? 'inside_dhaka' : 'outside_dhaka',
+          courierName: info.courierName || 'Pathao Courier',
+          pathaoConsignmentId: info.consignmentId || prev.pathaoConsignmentId,
+          pathaoOrderId: info.merchantOrderId || prev.pathaoOrderId,
+          recipientZone: info.recipientZone || prev.recipientZone,
+          recipientArea: info.recipientArea || prev.recipientArea,
+          itemQuantity: qty,
+          itemWeight: info.itemWeight || prev.itemWeight || 0.5,
+          deliveryCharge: nextDelivery,
+          items: nextItems,
+          ...totals,
+        };
+      });
+
+      setFeedback({
+        type: 'success',
+        text: `Extracted Pathao info (${info.consignmentId || info.merchantOrderId}) for ${info.recipientName || 'recipient'}.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to extract parcel info from Pathao.',
+      });
+    } finally {
+      setPullingPathao(false);
+    }
+  };
+
   const handleSaveReceipt = async () => {
     if (!user) return;
     setFeedback(null);
@@ -614,7 +853,7 @@ export const ReceiptsPage: React.FC = () => {
             : activeBusinessId
           : 'personal_mode'
       );
-      if (!editingReceipt && selectedCustomerId) {
+      if (!editingReceipt && selectedCustomerId && !loadedFromCustomerOrder) {
         const matchedCustomer = customers.find((c) => c.id === selectedCustomerId);
         if (matchedCustomer) {
           const netProductRevenue = Math.max(
@@ -651,6 +890,10 @@ export const ReceiptsPage: React.FC = () => {
     customerReceiptSchema.safeParse({
       ...draft,
       customerName: draft.customerName.trim() || 'Walk-in Customer',
+      customerPhone:
+        draft.customerPhone && isValidBdPhone(draft.customerPhone)
+          ? normalizeBdPhone(draft.customerPhone)
+          : '',
     });
 
   const handleDownloadPng = async () => {
@@ -720,6 +963,13 @@ export const ReceiptsPage: React.FC = () => {
       logoPosition: saved.logoPosition || 'left',
       fontSizeScale: saved.fontSizeScale || 'md',
       headerBgColor: saved.headerBgColor || '#f8fafc',
+      isCourierSticker: saved.isCourierSticker ?? false,
+      pathaoConsignmentId: saved.pathaoConsignmentId || '',
+      pathaoOrderId: saved.pathaoOrderId || '',
+      recipientZone: saved.recipientZone || '',
+      recipientArea: saved.recipientArea || '',
+      itemQuantity: saved.itemQuantity || 1,
+      itemWeight: saved.itemWeight || 0.5,
       items:
         saved.items.length > 0
           ? saved.items
@@ -758,6 +1008,7 @@ export const ReceiptsPage: React.FC = () => {
   const handleNewReceipt = () => {
     setEditingReceipt(undefined);
     setSelectedCustomerId('');
+    setLoadedFromCustomerOrder(false);
     setFeedback(null);
     const { date, time } = getNowDhakaDateTime();
     setDraft((prev) => {
@@ -778,12 +1029,18 @@ export const ReceiptsPage: React.FC = () => {
         customerAddress: '',
         customerDistrict: 'Dhaka',
         deliveryZone: 'inside_dhaka',
-        courierName: 'Steadfast Courier',
+        courierName: 'Pathao Courier',
         items: resetItems,
         deliveryCharge: 70,
         discountAmount: 0,
         vatPercent: 0,
         paidAmount: 0,
+        pathaoConsignmentId: '',
+        pathaoOrderId: '',
+        recipientZone: '',
+        recipientArea: '',
+        itemQuantity: 1,
+        itemWeight: 0.5,
         ...totals,
       };
     });
@@ -791,6 +1048,7 @@ export const ReceiptsPage: React.FC = () => {
 
   const handleLoadSavedReceipt = (saved: CustomerReceipt) => {
     setEditingReceipt(saved);
+    setLoadedFromCustomerOrder(false);
     setFeedback({
       type: 'success',
       text: `Loaded receipt ${saved.receiptNumber} for editing or download.`,
@@ -837,6 +1095,13 @@ export const ReceiptsPage: React.FC = () => {
       paidAmount: saved.paidAmount,
       dueAmount: saved.dueAmount,
       footerNote: saved.footerNote,
+      isCourierSticker: saved.isCourierSticker ?? false,
+      pathaoConsignmentId: saved.pathaoConsignmentId || '',
+      pathaoOrderId: saved.pathaoOrderId || '',
+      recipientZone: saved.recipientZone || '',
+      recipientArea: saved.recipientArea || '',
+      itemQuantity: saved.itemQuantity || 1,
+      itemWeight: saved.itemWeight || 0.5,
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -994,7 +1259,7 @@ export const ReceiptsPage: React.FC = () => {
                     'min-h-[40px] sm:min-h-0 py-2 px-1.5 sm:px-2.5 rounded-md text-[11px] sm:text-xs font-medium transition-colors cursor-pointer text-center leading-tight',
                     activeTab === tab.id
                       ? 'bg-[#22c55e]/15 text-[#4ade80] border border-[#22c55e]/30'
-                      : 'text-zinc-400 hover:text-zinc-100 border border-transparent'
+                      : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 border border-transparent'
                   )}
                 >
                   {tab.label}
@@ -1019,7 +1284,7 @@ export const ReceiptsPage: React.FC = () => {
                           'px-2.5 py-1.5 sm:py-1 rounded-md border text-[11px] font-medium cursor-pointer',
                           draft.memoTitle === preset
                             ? 'bg-[#22c55e]/15 border-[#22c55e] text-[#4ade80]'
-                            : 'bg-[#09090b] border-[#27272a] text-zinc-400 hover:text-zinc-100'
+                            : 'bg-zinc-50 dark:bg-[#09090b] border-zinc-200 dark:border-[#27272a] text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
                         )}
                       >
                         {preset}
@@ -1061,7 +1326,7 @@ export const ReceiptsPage: React.FC = () => {
                           'px-1.5 sm:px-2.5 min-h-[40px] sm:min-h-0 py-2 rounded-lg border text-[11px] sm:text-xs font-medium transition-colors cursor-pointer leading-tight text-center',
                           draft.logoType === opt.id
                             ? 'bg-[#22c55e]/15 border-[#22c55e] text-[#4ade80]'
-                            : 'bg-[#09090b] border-[#27272a] text-zinc-400 hover:text-zinc-100'
+                            : 'bg-zinc-50 dark:bg-[#09090b] border-zinc-200 dark:border-[#27272a] text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
                         )}
                       >
                         {opt.label}
@@ -1195,7 +1460,7 @@ export const ReceiptsPage: React.FC = () => {
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <Select
-                    label="Typography"
+                    label="Typography (6 Fonts)"
                     value={draft.textStyle}
                     onChange={(e) =>
                       setDraft((prev) => ({
@@ -1204,9 +1469,11 @@ export const ReceiptsPage: React.FC = () => {
                       }))
                     }
                   >
-                    <option value="modern_sans">Sans-Serif</option>
-                    <option value="classic_serif">Classic Serif</option>
-                    <option value="mono_thermal">Monospace</option>
+                    {TEXT_STYLE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </Select>
 
                   <Select
@@ -1225,13 +1492,16 @@ export const ReceiptsPage: React.FC = () => {
                   </Select>
 
                   <Select
-                    label="Paper Format"
+                    label="Paper / Sticker Format"
                     value={draft.paperStyle}
                     onChange={(e) => {
                       const paper = e.target.value as ReceiptPaperStyle;
+                      const isStickerSize =
+                        paper === 'sticker_4x6' || paper === 'sticker_3x2';
                       setDraft((prev) => ({
                         ...prev,
                         paperStyle: paper,
+                        isCourierSticker: isStickerSize ? true : prev.isCourierSticker,
                         headerBgColor:
                           paper === 'dark_luxury' && prev.headerBgColor === '#f8fafc'
                             ? '#121214'
@@ -1241,11 +1511,38 @@ export const ReceiptsPage: React.FC = () => {
                       }));
                     }}
                   >
-                    <option value="a4_clean">A4 Clean</option>
-                    <option value="pos_thermal">80mm Thermal</option>
-                    <option value="dark_luxury">Dark Sheet</option>
+                    {(Object.entries(PAPER_FORMAT_LABELS) as Array<[ReceiptPaperStyle, string]>).map(
+                      ([value, label]) => (
+                        <option key={value} value={value}>
+                          {label}
+                        </option>
+                      )
+                    )}
                   </Select>
                 </div>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#09090b] border border-[#27272a] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.isCourierSticker)}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        isCourierSticker: e.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 rounded border-zinc-700 bg-zinc-900 text-[#22c55e] focus:ring-[#22c55e]"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
+                      <Tag className="w-3.5 h-3.5 text-[#4ade80]" />
+                      Shipping Box Sticker Layout (Barcode + Pathao IDs + COD)
+                    </p>
+                    <p className="text-[11px] text-zinc-400 mt-0.5">
+                      Prints a high-contrast courier box label on 4×6", 3×2", 80mm/58mm thermal, A5, or A4.
+                    </p>
+                  </div>
+                </label>
 
                 {/* Accent Color */}
                 <div className="space-y-2">
@@ -1635,12 +1932,114 @@ export const ReceiptsPage: React.FC = () => {
                           'px-2.5 min-h-[40px] sm:min-h-0 py-2 rounded-lg border text-xs sm:text-[11px] font-medium transition-colors cursor-pointer',
                           draft.deliveryZone === z.id
                             ? 'bg-[#22c55e]/15 border-[#22c55e] text-[#4ade80]'
-                            : 'bg-[#09090b] border-[#27272a] text-zinc-400 hover:text-zinc-100'
+                            : 'bg-zinc-50 dark:bg-[#09090b] border-zinc-200 dark:border-[#27272a] text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
                         )}
                       >
                         {z.label}
                       </button>
                     ))}
+                  </div>
+                </div>
+
+                {/* Pathao & Shipping Sticker Extraction */}
+                <div className="p-3 bg-[#09090b] border border-[#27272a] rounded-lg space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+                      <Truck className="w-3.5 h-3.5 text-[#4ade80]" />
+                      Pathao / Shipping Sticker Data
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void handlePullPathaoInfo()}
+                      disabled={pullingPathao}
+                      className="min-h-[34px] sm:min-h-0"
+                    >
+                      {pullingPathao ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Truck className="w-3.5 h-3.5 text-[#4ade80]" />
+                      )}
+                      {pullingPathao ? 'Extracting...' : 'Extract from Pathao'}
+                    </Button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <Input
+                      label="Pathao Consignment ID"
+                      maxLength={100}
+                      value={draft.pathaoConsignmentId}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          pathaoConsignmentId: e.target.value,
+                        }))
+                      }
+                      placeholder="e.g. DL123456"
+                      className="font-mono"
+                    />
+                    <Input
+                      label="Pathao Order / Merchant ID"
+                      maxLength={100}
+                      value={draft.pathaoOrderId}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          pathaoOrderId: e.target.value,
+                        }))
+                      }
+                      placeholder="e.g. ORD-1024"
+                      className="font-mono"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    <Input
+                      label="Zone"
+                      maxLength={80}
+                      value={draft.recipientZone}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, recipientZone: e.target.value }))
+                      }
+                      placeholder="Mirpur"
+                    />
+                    <Input
+                      label="Area"
+                      maxLength={80}
+                      value={draft.recipientArea}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, recipientArea: e.target.value }))
+                      }
+                      placeholder="Section 10"
+                    />
+                    <Input
+                      label="Qty (pcs)"
+                      type="number"
+                      min={1}
+                      value={draft.itemQuantity}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          itemQuantity: Math.max(1, Math.round(Number(e.target.value) || 1)),
+                        }))
+                      }
+                      className="font-mono tabular-nums"
+                    />
+                    <Input
+                      label="Weight (kg)"
+                      type="number"
+                      min={0.1}
+                      step="0.1"
+                      value={draft.itemWeight}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          itemWeight: Math.max(0.1, Number(e.target.value) || 0.5),
+                        }))
+                      }
+                      className="font-mono tabular-nums"
+                    />
                   </div>
                 </div>
 
@@ -1890,12 +2289,15 @@ export const ReceiptsPage: React.FC = () => {
               <div className="text-xs text-zinc-400">
                 {t.receipts.livePreview} ·{' '}
                 <span className="font-mono text-zinc-200">
-                  {draft.paperStyle === 'pos_thermal'
-                    ? 'POS 80mm Thermal'
-                    : draft.paperStyle === 'dark_luxury'
-                    ? 'Dark Luxury'
-                    : 'A4 Clean'}
+                  {PAPER_FORMAT_LABELS[draft.paperStyle]}
                 </span>
+                {(draft.isCourierSticker ||
+                  draft.paperStyle === 'sticker_4x6' ||
+                  draft.paperStyle === 'sticker_3x2') && (
+                  <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-[#22c55e]/15 text-[#4ade80] font-mono text-[10px] font-semibold">
+                    Shipping Sticker
+                  </span>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto [&>button]:flex-1 sm:[&>button]:flex-none">
                 <Button
@@ -2093,7 +2495,7 @@ export const ReceiptsPage: React.FC = () => {
                   </thead>
                   <tbody className="divide-y divide-[#27272a] text-xs">
                     {filteredReceipts.map((r) => (
-                      <tr key={r.id} className="hover:bg-[#09090b]/40">
+                      <tr key={r.id} className="hover:bg-zinc-50 dark:hover:bg-[#09090b]/40 transition-colors">
                         <td className="py-3 px-4 font-mono font-semibold text-zinc-100 whitespace-nowrap">
                           {r.receiptNumber}
                         </td>

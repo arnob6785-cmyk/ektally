@@ -1,12 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
+  Bell,
   Briefcase,
   Building2,
+  Calculator,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronRight,
   FileText,
+  Globe,
   HandCoins,
   Handshake,
   LayoutDashboard,
@@ -25,12 +29,23 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { AppMode, BusinessProfile } from '../../types';
+import { AppMode, BusinessProfile, Customer } from '../../types';
 import { useAuth } from '../../hooks/useAuth';
 import { useLanguage } from '../../context/LanguageContext';
 import { useMode } from '../../context/ModeContext';
 import { useTheme } from '../../context/ThemeContext';
-import { cn, EKTALLY_LOGO_LIGHT_URL, EKTALLY_LOGO_URL } from '../../lib/utils';
+import { useCustomers, useProducts } from '../../hooks/useBusinessData';
+import { dbService } from '../../lib/api/db';
+import {
+  cn,
+  EKTALLY_LOGO_LIGHT_URL,
+  EKTALLY_LOGO_URL,
+  formatMoney,
+  getCustomerOrderTotals,
+  getStockStatus,
+  getTodayDhakaDate,
+  normalizeCustomerOrderStatus,
+} from '../../lib/utils';
 import { LanguageToggle } from '../ui/LanguageToggle';
 import { ThemeToggle } from '../ui/ThemeToggle';
 import { PWAInstallButton } from '../ui/PWAControls';
@@ -60,11 +75,18 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
     setActiveBusinessId,
     addBusiness,
     deleteBusiness,
+    matchesBusiness,
   } = useMode();
+
+  const { customers } = useCustomers(user, Boolean(user) && mode === 'business');
+  const { products } = useProducts(user, Boolean(user) && mode === 'business');
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [approvingOrderId, setApprovingOrderId] = useState<string | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
+  const [readNotifIds, setReadNotifIds] = useState<Set<string>>(() => new Set());
 
   const [bizMenuOpen, setBizMenuOpen] = useState(false);
   const [newBizName, setNewBizName] = useState('');
@@ -76,8 +98,28 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
 
   const bizDropdownRef = useRef<HTMLDivElement>(null);
   const mobileMoreRef = useRef<HTMLDivElement>(null);
+  const notifRef = useRef<HTMLDivElement>(null);
   const location = useLocation();
   const navigate = useNavigate();
+
+  const notifStorageKey = `ektally_read_notifs_${user?.uid || 'anon'}_${activeBusinessId || 'default'}`;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(notifStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setReadNotifIds(new Set(parsed.filter((x): x is string => typeof x === 'string')));
+          return;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setReadNotifIds(new Set());
+  }, [notifStorageKey]);
 
   const navItems =
     mode === 'business'
@@ -90,6 +132,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
           { to: '/pathao', label: t.nav.pathaoDelivery, icon: Truck },
           { to: '/partners', label: t.nav.partners, icon: Handshake },
           { to: '/receipts', label: t.nav.receiptStudio, icon: FileText },
+          { to: '/calculator', label: t.nav.calculator, icon: Calculator },
           { to: '/settings', label: t.nav.settingsData, icon: Settings },
         ]
       : [
@@ -107,7 +150,8 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         location.pathname.startsWith('/customers') ||
         location.pathname.startsWith('/pathao') ||
         location.pathname.startsWith('/partners') ||
-        location.pathname.startsWith('/receipts'))
+        location.pathname.startsWith('/receipts') ||
+        location.pathname.startsWith('/calculator'))
     ) {
       navigate('/', { replace: true });
     } else if (mode === 'business' && location.pathname.startsWith('/loans')) {
@@ -139,7 +183,19 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
   }, [mobileMoreOpen]);
 
   useEffect(() => {
+    if (!notifOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (notifRef.current && !notifRef.current.contains(event.target as Node)) {
+        setNotifOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [notifOpen]);
+
+  useEffect(() => {
     setMobileMoreOpen(false);
+    setNotifOpen(false);
     setMobileOpen(false);
   }, [location.pathname]);
 
@@ -221,6 +277,101 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
     }
   };
 
+  const todayDhaka = getTodayDhakaDate();
+
+  const pendingWebsiteOrders =
+    mode === 'business'
+      ? customers.filter(
+          (c) =>
+            matchesBusiness(c.businessId) && c.approvalStatus === 'pending_approval'
+        )
+      : [];
+
+  const bookedReminders =
+    mode === 'business'
+      ? customers.filter((c) => {
+          if (!matchesBusiness(c.businessId)) return false;
+          if (normalizeCustomerOrderStatus(c.orderStatus) !== 'booked') return false;
+          const bDate = (c.bookedDate || '').trim();
+          return Boolean(bDate) && bDate <= todayDhaka;
+        })
+      : [];
+
+  const lowStockProducts =
+    mode === 'business'
+      ? products.filter(
+          (p) => matchesBusiness(p.businessId) && getStockStatus(p) !== 'in_stock'
+        )
+      : [];
+
+  const totalAlerts =
+    pendingWebsiteOrders.length + bookedReminders.length + lowStockProducts.length;
+
+  const getWebsiteAlertId = (order: Customer) =>
+    `web:${order.id}:${order.approvalStatus || 'pending'}`;
+  const getBookedAlertId = (order: Customer) =>
+    `booked:${order.id}:${(order.bookedDate || '').trim()}`;
+  const getStockAlertId = (prod: { id: string; stockQty: number }) =>
+    `stock:${prod.id}:${prod.stockQty}`;
+
+  const allAlertIds = [
+    ...pendingWebsiteOrders.map(getWebsiteAlertId),
+    ...bookedReminders.map(getBookedAlertId),
+    ...lowStockProducts.map(getStockAlertId),
+  ];
+
+  const unreadAlertsCount = allAlertIds.filter((id) => !readNotifIds.has(id)).length;
+
+  const markAlertsRead = (idsToMark: string[]) => {
+    if (idsToMark.length === 0) return;
+    setReadNotifIds((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const id of idsToMark) {
+        if (!next.has(id)) {
+          next.add(id);
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      // Keep stored set bounded to active IDs + recent entries
+      const activeSet = new Set(allAlertIds);
+      const compacted = Array.from(next).filter((id) => activeSet.has(id)).slice(-200);
+      const finalSet = new Set(compacted.length > 0 ? compacted : Array.from(next).slice(-200));
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem(notifStorageKey, JSON.stringify(Array.from(finalSet)));
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+      return finalSet;
+    });
+  };
+
+  const handleToggleNotifPopover = () => {
+    setNotifOpen((prev) => {
+      const opening = !prev;
+      if (opening && allAlertIds.length > 0) {
+        markAlertsRead(allAlertIds);
+      }
+      return opening;
+    });
+  };
+
+  const handleQuickApproveOrder = async (customer: Customer) => {
+    if (!user) return;
+    markAlertsRead([getWebsiteAlertId(customer)]);
+    setApprovingOrderId(customer.id);
+    try {
+      await dbService.approveWebsiteOrder(user, customer, 'approved');
+    } catch {
+      // Handled via live subscription / customer page
+    } finally {
+      setApprovingOrderId(null);
+    }
+  };
+
   const handleDeleteBusiness = async (biz: BusinessProfile) => {
     setBizError(null);
     setBizSaving(true);
@@ -254,7 +405,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
           onClick={() => setMobileOpen(false)}
           aria-label="Close sidebar"
           className={cn(
-            'min-h-[44px] min-w-[44px] inline-flex items-center justify-center -mr-2 text-zinc-400 hover:text-zinc-100 rounded-md cursor-pointer',
+            'min-h-[44px] min-w-[44px] inline-flex items-center justify-center -mr-2 text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b] rounded-md cursor-pointer',
             fullScreenDesktop ? '' : 'lg:hidden'
           )}
         >
@@ -398,7 +549,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                   'flex items-center gap-3 px-3 min-h-[44px] lg:min-h-0 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap',
                   isActive
                     ? 'bg-[#22c55e]/15 text-[#4ade80] border border-[#22c55e]/30'
-                    : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#18181b] border border-transparent'
+                    : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b] border border-transparent'
                 )
               }
             >
@@ -418,7 +569,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                   'flex items-center justify-between gap-2 px-3 min-h-[44px] lg:min-h-0 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap',
                   isActive
                     ? 'bg-[#22c55e]/15 text-[#4ade80] border border-[#22c55e]/30'
-                    : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#18181b] border border-transparent'
+                    : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b] border border-transparent'
                 )
               }
             >
@@ -441,7 +592,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
               'flex items-center gap-3 px-2 py-2 rounded-lg transition-colors border',
               isActive
                 ? 'bg-[#22c55e]/10 border-[#22c55e]/30'
-                : 'border-transparent hover:bg-[#18181b] hover:border-[#27272a]'
+                : 'border-transparent hover:bg-zinc-100 dark:hover:bg-[#18181b] hover:border-zinc-200 dark:hover:border-[#27272a]'
             )
           }
           title={t.nav.myProfile}
@@ -480,7 +631,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         <button
           type="button"
           onClick={logout}
-          className="mt-1 w-full flex items-center justify-center gap-2 px-3 min-h-[44px] lg:min-h-0 py-2 text-xs font-medium text-zinc-300 hover:text-zinc-100 hover:bg-[#18181b] border border-transparent hover:border-[#27272a] rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+          className="mt-1 w-full flex items-center justify-center gap-2 px-3 min-h-[44px] lg:min-h-0 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b] border border-transparent hover:border-zinc-200 dark:hover:border-[#27272a] rounded-lg transition-colors cursor-pointer whitespace-nowrap"
         >
           <LogOut className="w-3.5 h-3.5" />
           {t.common.signOut}
@@ -540,6 +691,235 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
           </div>
 
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+            {mode === 'business' && (
+              <div ref={notifRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={handleToggleNotifPopover}
+                  aria-label={`Notifications (${unreadAlertsCount} unread, ${totalAlerts} active)`}
+                  aria-expanded={notifOpen}
+                  className={cn(
+                    'relative min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border transition-colors cursor-pointer',
+                    notifOpen
+                      ? 'bg-[#22c55e]/15 border-[#22c55e]/40 text-emerald-700 dark:text-[#4ade80]'
+                      : 'bg-white dark:bg-[#09090b] border-zinc-200 dark:border-[#27272a] hover:bg-zinc-100 dark:hover:bg-[#18181b] hover:border-zinc-300 dark:hover:border-zinc-600 text-zinc-700 dark:text-zinc-200 hover:text-zinc-900 dark:hover:text-zinc-100'
+                  )}
+                >
+                  <Bell className="w-4 h-4" />
+                  {unreadAlertsCount > 0 && (
+                    <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#22c55e] text-zinc-950 font-mono text-[10px] font-bold flex items-center justify-center tabular-nums">
+                      {unreadAlertsCount > 99 ? '99+' : unreadAlertsCount}
+                    </span>
+                  )}
+                </button>
+
+                {notifOpen && (
+                  <div className="fixed sm:absolute right-2 sm:right-0 top-14 sm:top-auto sm:mt-1.5 w-[min(23rem,calc(100vw-1rem))] bg-[#121214] border border-[#27272a] rounded-xl shadow-2xl z-50 overflow-hidden">
+                    <div className="px-3.5 py-2.5 border-b border-[#27272a] flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-zinc-100">
+                        Notifications &amp; Reminders
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] font-mono tabular-nums text-zinc-400">
+                          {totalAlerts} active
+                        </span>
+                        {unreadAlertsCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => markAlertsRead(allAlertIds)}
+                            className="text-[11px] font-medium text-emerald-700 dark:text-[#4ade80] hover:underline cursor-pointer"
+                          >
+                            Mark read
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="max-h-[70vh] overflow-y-auto divide-y divide-[#27272a]">
+                      {totalAlerts === 0 ? (
+                        <div className="p-6 text-center text-xs text-zinc-400">
+                          All clear — no pending website orders, due bookings, or low stock alerts right now.
+                        </div>
+                      ) : (
+                        <>
+                          {pendingWebsiteOrders.length > 0 && (
+                            <div className="p-3 space-y-2">
+                              <div className="flex items-center justify-between text-[11px] font-medium text-sky-400">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <Globe className="w-3.5 h-3.5" />
+                                  <span>
+                                    Website Orders Awaiting Approval ({pendingWebsiteOrders.length})
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    markAlertsRead(pendingWebsiteOrders.map(getWebsiteAlertId));
+                                    setNotifOpen(false);
+                                    navigate('/customers');
+                                  }}
+                                  className="hover:underline cursor-pointer"
+                                >
+                                  View All
+                                </button>
+                              </div>
+                              <div className="space-y-1.5">
+                                {pendingWebsiteOrders.slice(0, 5).map((order) => {
+                                  const orderTotals = getCustomerOrderTotals(order);
+                                  const codAmt =
+                                    orderTotals.orderTotal > 0
+                                      ? orderTotals.orderTotal
+                                      : order.totalSpent || 0;
+                                  const alertId = getWebsiteAlertId(order);
+                                  return (
+                                    <div
+                                      key={order.id}
+                                      onClick={() => markAlertsRead([alertId])}
+                                      className="p-2.5 rounded-lg bg-[#09090b] border border-[#27272a] flex items-center justify-between gap-2 text-xs"
+                                    >
+                                      <div className="min-w-0">
+                                        <p className="font-medium text-zinc-100 truncate">
+                                          {order.name}
+                                          {order.externalOrderId ? ` (#${order.externalOrderId})` : ''}
+                                        </p>
+                                        <p className="text-[11px] font-mono text-zinc-400 tabular-nums truncate">
+                                          {order.phone} · {formatMoney(codAmt, 'BDT')}
+                                        </p>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        disabled={approvingOrderId === order.id}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void handleQuickApproveOrder(order);
+                                        }}
+                                        className="px-2.5 py-1.5 text-[11px] font-semibold bg-[#22c55e] hover:bg-[#16a34a] text-zinc-950 rounded-md cursor-pointer shrink-0 disabled:opacity-50"
+                                      >
+                                        {approvingOrderId === order.id ? '...' : 'Approve'}
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {bookedReminders.length > 0 && (
+                            <div className="p-3 space-y-2">
+                              <div className="flex items-center justify-between text-[11px] font-medium text-amber-400">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <CalendarClock className="w-3.5 h-3.5" />
+                                  <span>
+                                    Booked Inquiry Reminders ({bookedReminders.length})
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    markAlertsRead(bookedReminders.map(getBookedAlertId));
+                                    setNotifOpen(false);
+                                    navigate('/customers');
+                                  }}
+                                  className="hover:underline cursor-pointer"
+                                >
+                                  Open Orders
+                                </button>
+                              </div>
+                              <div className="space-y-1.5">
+                                {bookedReminders.slice(0, 5).map((order) => {
+                                  const isOverdue = (order.bookedDate || '') < todayDhaka;
+                                  const alertId = getBookedAlertId(order);
+                                  return (
+                                    <button
+                                      key={order.id}
+                                      type="button"
+                                      onClick={() => {
+                                        markAlertsRead([alertId]);
+                                        setNotifOpen(false);
+                                        navigate('/customers');
+                                      }}
+                                      className="w-full text-left p-2.5 rounded-lg bg-[#09090b] border border-[#27272a] hover:bg-zinc-100 dark:hover:bg-[#18181b] hover:border-amber-500/40 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                                    >
+                                      <div className="min-w-0">
+                                        <p className="font-medium text-zinc-100 truncate">
+                                          {order.name} · {order.phone}
+                                        </p>
+                                        <p className="text-[11px] text-zinc-400 truncate">
+                                          Booked Date: {order.bookedDate} — Inquiry / status update needed
+                                        </p>
+                                      </div>
+                                      <span
+                                        className={cn(
+                                          'text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0',
+                                          isOverdue
+                                            ? 'bg-red-500/10 border-red-500/30 text-red-400'
+                                            : 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+                                        )}
+                                      >
+                                        {isOverdue ? 'Overdue' : 'Today'}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {lowStockProducts.length > 0 && (
+                            <div className="p-3 space-y-2">
+                              <div className="flex items-center justify-between text-[11px] font-medium text-red-400">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <Package className="w-3.5 h-3.5" />
+                                  <span>
+                                    Low / Out of Stock ({lowStockProducts.length})
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    markAlertsRead(lowStockProducts.map(getStockAlertId));
+                                    setNotifOpen(false);
+                                    navigate('/products');
+                                  }}
+                                  className="hover:underline cursor-pointer"
+                                >
+                                  Restock
+                                </button>
+                              </div>
+                              <div className="space-y-1.5">
+                                {lowStockProducts.slice(0, 4).map((prod) => {
+                                  const alertId = getStockAlertId(prod);
+                                  return (
+                                    <button
+                                      key={prod.id}
+                                      type="button"
+                                      onClick={() => {
+                                        markAlertsRead([alertId]);
+                                        setNotifOpen(false);
+                                        navigate('/products');
+                                      }}
+                                      className="w-full text-left p-2 rounded-lg bg-[#09090b] border border-[#27272a] hover:bg-zinc-100 dark:hover:bg-[#18181b] hover:border-zinc-400 dark:hover:border-zinc-600 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                                    >
+                                      <span className="truncate font-medium text-zinc-100">
+                                        {prod.name}
+                                      </span>
+                                      <span className="font-mono text-[11px] text-red-400 shrink-0 tabular-nums">
+                                        {prod.stockQty} left
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <ThemeToggle compactMobile />
             <LanguageToggle compactMobile />
 
@@ -595,7 +975,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                                   'flex-1 min-w-0 flex items-center justify-between gap-2 px-2.5 py-2 text-xs rounded-lg transition-colors cursor-pointer text-left',
                                   selected
                                     ? 'bg-[#22c55e]/15 text-[#4ade80] border border-[#22c55e]/30'
-                                    : 'text-zinc-200 hover:bg-[#18181b] border border-transparent'
+                                    : 'text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#18181b] border border-transparent'
                                 )}
                               >
                                 <span className="truncate font-medium">{b.name}</span>
@@ -697,7 +1077,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                   'inline-flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1.5 sm:py-1 text-[11px] sm:text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0',
                   mode === 'business'
                     ? 'bg-[#22c55e] text-zinc-950 font-semibold'
-                    : 'text-zinc-400 hover:text-zinc-100'
+                    : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
                 )}
               >
                 <Briefcase className="hidden sm:inline w-3.5 h-3.5 shrink-0" />
@@ -710,7 +1090,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                   'inline-flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1.5 sm:py-1 text-[11px] sm:text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0',
                   mode === 'personal'
                     ? 'bg-[#22c55e] text-zinc-950 font-semibold'
-                    : 'text-zinc-400 hover:text-zinc-100'
+                    : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
                 )}
               >
                 <UserIcon className="hidden sm:inline w-3.5 h-3.5 shrink-0" />
@@ -728,7 +1108,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                   'hidden md:inline-flex items-center gap-2 px-2.5 py-1.5 min-h-[34px] rounded-lg border transition-colors shrink-0 whitespace-nowrap',
                   isActive
                     ? 'bg-[#22c55e]/15 border-[#22c55e]/40 text-[#4ade80]'
-                    : 'bg-[#09090b] border-[#27272a] hover:border-zinc-600 text-zinc-200 hover:text-zinc-100'
+                    : 'bg-white dark:bg-[#09090b] border-zinc-200 dark:border-[#27272a] hover:bg-zinc-100 dark:hover:bg-[#18181b] hover:border-zinc-300 dark:hover:border-zinc-600 text-zinc-700 dark:text-zinc-200 hover:text-zinc-900 dark:hover:text-zinc-100'
                 )
               }
             >
@@ -761,7 +1141,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                   'min-h-[40px] min-w-[38px] inline-flex items-center justify-center rounded-lg border transition-colors cursor-pointer',
                   mobileMoreOpen
                     ? 'bg-[#22c55e]/15 border-[#22c55e]/40 text-[#4ade80]'
-                    : 'bg-[#09090b] border-[#27272a] hover:border-zinc-600 text-zinc-200 hover:text-zinc-100'
+                    : 'bg-white dark:bg-[#09090b] border-zinc-200 dark:border-[#27272a] hover:bg-zinc-100 dark:hover:bg-[#18181b] hover:border-zinc-300 dark:hover:border-zinc-600 text-zinc-700 dark:text-zinc-200 hover:text-zinc-900 dark:hover:text-zinc-100'
                 )}
               >
                 <MoreVertical className="w-4 h-4" />
@@ -777,7 +1157,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                         'flex items-center gap-2.5 px-2.5 py-2.5 rounded-lg border transition-colors',
                         isActive
                           ? 'bg-[#22c55e]/15 border-[#22c55e]/40 text-[#4ade80]'
-                          : 'bg-[#09090b] border-[#27272a] text-zinc-100 hover:border-zinc-600'
+                          : 'bg-[#09090b] border-[#27272a] text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b] hover:border-zinc-300 dark:hover:border-zinc-600'
                       )
                     }
                   >
@@ -811,7 +1191,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                       setMobileMoreOpen(false);
                       setMobileOpen(true);
                     }}
-                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 min-h-[40px] text-xs font-medium text-zinc-200 hover:text-zinc-100 hover:bg-[#18181b] rounded-lg border border-[#27272a]/70 transition-colors cursor-pointer"
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 min-h-[40px] text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b] rounded-lg border border-zinc-200 dark:border-[#27272a]/70 transition-colors cursor-pointer"
                   >
                     <span className="inline-flex items-center gap-2">
                       <Menu className="w-3.5 h-3.5 text-[#4ade80]" />
@@ -830,7 +1210,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                       setMobileMoreOpen(false);
                       void logout();
                     }}
-                    className="w-full flex items-center gap-2 px-2.5 py-2 min-h-[40px] text-xs font-medium text-zinc-300 hover:text-zinc-100 hover:bg-[#18181b] rounded-lg transition-colors cursor-pointer"
+                    className="w-full flex items-center gap-2 px-2.5 py-2 min-h-[40px] text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b] rounded-lg transition-colors cursor-pointer"
                   >
                     <LogOut className="w-3.5 h-3.5 text-zinc-400" />
                     <span>{t.common.signOut}</span>

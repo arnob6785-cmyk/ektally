@@ -508,6 +508,8 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
       photographerName,
       studioName,
       vendorOrCourier,
+      sourceProductId: editingExpense?.sourceProductId || '',
+      sourceStockLogId: editingExpense?.sourceStockLogId || '',
     });
 
     if (!parsed.success) {

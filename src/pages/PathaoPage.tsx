@@ -9,6 +9,8 @@ import {
   RefreshCw,
   Search,
   Send,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   Truck,
 } from 'lucide-react';
@@ -22,6 +24,7 @@ import {
   useSettings,
 } from '../hooks/useBusinessData';
 import { dbService, PathaoServerStatus } from '../lib/api/db';
+import { evaluatePhoneCourierGate } from '../lib/businessCalc';
 import {
   COURIER_PROVIDER_LABELS,
   exportPathaoBulkCsv,
@@ -29,11 +32,11 @@ import {
   getCustomerOrderSummary,
   toLocalBdPhone11,
 } from '../lib/utils';
-import { CourierProvider, Customer, PathaoParcel } from '../types';
+import { CourierProvider, Customer, PathaoParcel, PhoneFraudCheckResult } from '../types';
 import { DashboardShell } from '../components/layout/DashboardShell';
 import { CourierIntegrationsManager } from '../components/courier/CourierIntegrationsManager';
 import { PathaoDispatchModal } from '../components/pathao/PathaoDispatchModal';
-import { Button, Card } from '../components/ui';
+import { Button, Card, Modal } from '../components/ui';
 
 type ParcelFilter = 'all' | 'api' | 'queued';
 
@@ -72,15 +75,33 @@ export const PathaoPage: React.FC = () => {
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [fraudThresholdInput, setFraudThresholdInput] = useState<string>(
+    String(settings?.fraudThresholdPercent ?? 50)
+  );
+  const [savingThreshold, setSavingThreshold] = useState(false);
+  const [phoneToCheck, setPhoneToCheck] = useState('');
+  const [checkingPhone, setCheckingPhone] = useState(false);
+  const [phoneLookupResult, setPhoneLookupResult] = useState<PhoneFraudCheckResult | null>(null);
+  const [fraudWarning, setFraudWarning] = useState<{
+    parcel: PathaoParcel;
+    score: PhoneFraudCheckResult;
+  } | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
   );
+
+  useEffect(() => {
+    if (settings?.fraudThresholdPercent !== undefined) {
+      setFraudThresholdInput(String(settings.fraudThresholdPercent));
+    }
+  }, [settings?.fraudThresholdPercent]);
 
   useEffect(() => {
     setConfirmDeleteId(null);
     setSelectedCustomer(null);
     setEditingParcel(null);
     setModalOpen(false);
+    setFraudWarning(null);
     setFeedback(null);
   }, [activeBusinessId]);
 
@@ -194,7 +215,45 @@ export const PathaoPage: React.FC = () => {
     setModalOpen(true);
   };
 
-  const handleQuickSendQueued = async (parcel: PathaoParcel) => {
+  const activeFraudThreshold = settings?.fraudThresholdPercent ?? 50;
+
+  const handleSaveFraudThreshold = async () => {
+    if (!user) return;
+    const clamped = Math.max(1, Math.min(100, Math.round(Number(fraudThresholdInput) || 50)));
+    setFraudThresholdInput(String(clamped));
+    setSavingThreshold(true);
+    try {
+      await dbService.updateFraudThreshold(user, clamped);
+      setFeedback({ type: 'success', text: `Courier phone gate set to ≥ ${clamped}%.` });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to save courier gate.',
+      });
+    } finally {
+      setSavingThreshold(false);
+    }
+  };
+
+  const handleManualPhoneFraudCheck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!phoneToCheck.trim()) return;
+    setCheckingPhone(true);
+    setFeedback(null);
+    try {
+      const res = await dbService.checkCourierPhoneScore(phoneToCheck.trim(), activeBusinessId);
+      setPhoneLookupResult(res);
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to check phone history.',
+      });
+    } finally {
+      setCheckingPhone(false);
+    }
+  };
+
+  const handleQuickSendQueued = async (parcel: PathaoParcel, bypassFraudGate = false) => {
     if (!user) return;
     const targetIntegration =
       (parcel.courierIntegrationId &&
@@ -226,6 +285,28 @@ export const PathaoPage: React.FC = () => {
         setSendingId(null);
         return;
       }
+
+      if (!bypassFraudGate) {
+        try {
+          const score = await dbService.checkCourierPhoneScore(
+            parcel.recipientPhone,
+            parcel.businessId || activeBusinessId
+          );
+          const gate = evaluatePhoneCourierGate(
+            score.successRate,
+            score.hasHistory,
+            activeFraudThreshold
+          );
+          if (gate.shouldWarn) {
+            setFraudWarning({ parcel, score });
+            setSendingId(null);
+            return;
+          }
+        } catch {
+          // Continue if fraud check lookup fails
+        }
+      }
+      setFraudWarning(null);
 
       const result = await dbService.dispatchPathaoParcel(
         user,
@@ -559,6 +640,34 @@ export const PathaoPage: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] text-xs">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80] shrink-0" />
+                <label htmlFor="pathao-gate-input" className="text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                  Gate ≥
+                </label>
+                <input
+                  id="pathao-gate-input"
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={fraudThresholdInput}
+                  onChange={(e) => setFraudThresholdInput(e.target.value)}
+                  onBlur={() => void handleSaveFraudThreshold()}
+                  className="w-12 px-1 py-0.5 text-center font-mono text-xs bg-white dark:bg-[#121214] text-zinc-900 dark:text-zinc-100 border border-zinc-200 dark:border-[#27272a] rounded"
+                />
+                <span className="text-zinc-500 font-mono">%</span>
+                {String(activeFraudThreshold) !== fraudThresholdInput && (
+                  <button
+                    type="button"
+                    disabled={savingThreshold}
+                    onClick={() => void handleSaveFraudThreshold()}
+                    className="text-[11px] font-semibold text-emerald-600 dark:text-[#4ade80] hover:underline cursor-pointer"
+                  >
+                    Save
+                  </button>
+                )}
+              </div>
+
               {(
                 [
                   { id: 'all', label: t.pathao.filterAll },
@@ -585,6 +694,60 @@ export const PathaoPage: React.FC = () => {
               </span>
             </div>
           </div>
+
+          {/* Quick Phone Fraud / Delivery Score Checker */}
+          <form
+            onSubmit={handleManualPhoneFraudCheck}
+            className="pt-3 border-t border-zinc-200 dark:border-[#27272a] flex flex-col sm:flex-row sm:items-center gap-2 text-xs"
+          >
+            <label
+              htmlFor="pathao-phone-fraud-check"
+              className="inline-flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-300 shrink-0"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+              <span>Check Buyer Phone Ratio:</span>
+            </label>
+            <input
+              id="pathao-phone-fraud-check"
+              type="tel"
+              value={phoneToCheck}
+              onChange={(e) => setPhoneToCheck(e.target.value)}
+              placeholder="017XXXXXXXX or +8801..."
+              className="w-full sm:w-56 px-2.5 py-1.5 font-mono text-xs bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg focus:outline-none focus:border-[#22c55e]"
+            />
+            <Button
+              type="submit"
+              variant="secondary"
+              size="sm"
+              disabled={checkingPhone || phoneToCheck.trim().length < 8}
+            >
+              <span>{checkingPhone ? 'Checking...' : 'Check Ratio'}</span>
+            </Button>
+
+            {phoneLookupResult && (
+              <div
+                className={`flex-1 px-3 py-1.5 rounded-lg border font-mono text-[11px] flex flex-wrap items-center justify-between gap-2 ${
+                  phoneLookupResult.hasHistory &&
+                  phoneLookupResult.successRate < activeFraudThreshold
+                    ? 'bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-300'
+                    : 'bg-emerald-50 dark:bg-[#22c55e]/10 border-emerald-200 dark:border-[#22c55e]/30 text-emerald-700 dark:text-[#4ade80]'
+                }`}
+              >
+                <span>
+                  {phoneLookupResult.hasHistory
+                    ? `${phoneLookupResult.phone}: ${phoneLookupResult.successRate}% success (${phoneLookupResult.deliveredCount} delivered / ${phoneLookupResult.returnedCount} returned / ${phoneLookupResult.fraudCount} fraud out of ${phoneLookupResult.totalOrders})`
+                    : `${phoneLookupResult.phone}: Clean — no past return/fraud records`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPhoneLookupResult(null)}
+                  className="text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+          </form>
         </Card>
 
         {/* Parcels List */}
@@ -958,6 +1121,50 @@ export const PathaoPage: React.FC = () => {
             });
           }}
         />
+      )}
+
+      {fraudWarning && (
+        <Modal
+          open={Boolean(fraudWarning)}
+          onClose={() => setFraudWarning(null)}
+          title="Buyer Phone Fraud Gate Warning"
+          subtitle={`Success rate is below your ${activeFraudThreshold}% threshold.`}
+          maxWidthClass="max-w-md"
+        >
+          <div className="p-5 space-y-4 text-xs">
+            <div className="flex items-start gap-3 p-3 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30">
+              <ShieldAlert className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-semibold text-zinc-900 dark:text-zinc-100">
+                  {fraudWarning.parcel.recipientName} ({toLocalBdPhone11(fraudWarning.parcel.recipientPhone)})
+                </p>
+                <p className="font-mono text-amber-800 dark:text-amber-300">
+                  Delivery Score: {fraudWarning.score.successRate}% (Threshold: ≥{activeFraudThreshold}%)
+                </p>
+                <p className="text-zinc-600 dark:text-zinc-400">
+                  Delivered {fraudWarning.score.deliveredCount} / {fraudWarning.score.totalOrders} · Returned{' '}
+                  {fraudWarning.score.returnedCount} · Fraud / No-Call {fraudWarning.score.fraudCount}
+                </p>
+              </div>
+            </div>
+            <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed">
+              Call and verify with this buyer before dispatching. Click confirm only if the buyer has confirmed delivery.
+            </p>
+            <div className="flex justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-[#27272a]">
+              <Button type="button" variant="ghost" size="sm" onClick={() => setFraudWarning(null)}>
+                Cancel Dispatch
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => void handleQuickSendQueued(fraudWarning.parcel, true)}
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Buyer Contacted — Send Now</span>
+              </Button>
+            </div>
+          </div>
+        </Modal>
       )}
     </DashboardShell>
   );

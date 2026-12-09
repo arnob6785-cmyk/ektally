@@ -17,6 +17,7 @@ import {
   ProductStockLog,
   ReceiptTemplate,
   UserSettings,
+  WebsiteIntegration,
 } from '../types';
 
 export function useExpenses(user: AppUser | null, enabled: boolean) {
@@ -319,6 +320,36 @@ export function useCourierIntegrations(user: AppUser | null, enabled: boolean) {
   }, [user, enabled]);
 
   return { integrations, loading, error };
+}
+
+export function useWebsiteIntegrations(user: AppUser | null, enabled: boolean) {
+  const [websites, setWebsites] = useState<WebsiteIntegration[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!user || !enabled) {
+      setWebsites([]);
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    const unsub = dbService.subscribeWebsiteIntegrations(
+      user,
+      (list) => {
+        setWebsites(list);
+        setLoading(false);
+      },
+      (err) => {
+        setError(err.message);
+        setLoading(false);
+      }
+    );
+    return () => unsub();
+  }, [user, enabled]);
+
+  return { websites, loading, error };
 }
 
 export function useSettings(user: AppUser | null, enabled: boolean) {

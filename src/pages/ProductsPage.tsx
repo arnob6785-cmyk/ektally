@@ -12,6 +12,7 @@ import {
   Plus,
   Search,
   Trash2,
+  Truck,
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
@@ -26,13 +27,23 @@ import { dbService } from '../lib/api/db';
 import {
   exportProductsCsv,
   formatMoney,
+  generateSafeId,
   getStockStatus,
   getTodayDhakaDate,
   PRODUCT_CATEGORIES,
 } from '../lib/utils';
 import { productRestockSchema } from '../lib/validators/schemas';
-import { Product, ProductStockChangeType, StockStatus } from '../types';
+import {
+  ExpensePaymentStatus,
+  Product,
+  ProductStockChangeType,
+  StockStatus,
+} from '../types';
 import { DashboardShell } from '../components/layout/DashboardShell';
+import {
+  PathaoDispatchModal,
+  PathaoPrefillSeed,
+} from '../components/pathao/PathaoDispatchModal';
 import { ProductModal } from '../components/products/ProductModal';
 import { LightboxImageItem, LightboxModal } from '../components/ui/LightboxModal';
 import { Button, Card, Input, Modal, Select } from '../components/ui';
@@ -110,6 +121,13 @@ export const ProductsPage: React.FC = () => {
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [lightboxItems, setLightboxItems] = useState<LightboxImageItem[] | null>(null);
 
+  // Selection & contextual top action bar state
+  const [selectedProductIds, setSelectedProductIds] = useState<Set<string>>(new Set());
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [pathaoModalOpen, setPathaoModalOpen] = useState(false);
+  const [pathaoSeed, setPathaoSeed] = useState<PathaoPrefillSeed | null>(null);
+
   // Restock modal state
   const [restockModalOpen, setRestockModalOpen] = useState(false);
   const [restockProductId, setRestockProductId] = useState('');
@@ -119,14 +137,20 @@ export const ProductsPage: React.FC = () => {
   const [restockUnitCost, setRestockUnitCost] = useState('');
   const [restockDate, setRestockDate] = useState(getTodayDhakaDate());
   const [restockNotes, setRestockNotes] = useState('');
+  const [restockLogExpense, setRestockLogExpense] = useState(true);
+  const [restockPayStatus, setRestockPayStatus] = useState<ExpensePaymentStatus>('paid');
+  const [restockPaidAmount, setRestockPaidAmount] = useState('');
   const [restocking, setRestocking] = useState(false);
   const [restockError, setRestockError] = useState<string | null>(null);
 
   React.useEffect(() => {
     setConfirmDeleteId(null);
+    setConfirmBulkDelete(false);
+    setSelectedProductIds(new Set());
     setEditingProduct(null);
     setModalOpen(false);
     setRestockModalOpen(false);
+    setPathaoModalOpen(false);
     setActionError(null);
     setActionNotice(null);
   }, [activeBusiness?.id]);
@@ -180,6 +204,37 @@ export const ProductsPage: React.FC = () => {
       );
     });
   }, [businessProducts, statusFilter, categoryFilter, searchQuery]);
+
+  const selectedProducts = useMemo(
+    () => businessProducts.filter((p) => selectedProductIds.has(p.id)),
+    [businessProducts, selectedProductIds]
+  );
+
+  const allFilteredProductsSelected =
+    filteredProducts.length > 0 && filteredProducts.every((p) => selectedProductIds.has(p.id));
+
+  const toggleSelectOneProduct = (id: string) => {
+    setConfirmBulkDelete(false);
+    setSelectedProductIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllProducts = () => {
+    setConfirmBulkDelete(false);
+    setSelectedProductIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredProductsSelected) {
+        filteredProducts.forEach((p) => next.delete(p.id));
+      } else {
+        filteredProducts.forEach((p) => next.add(p.id));
+      }
+      return next;
+    });
+  };
 
   const filteredHistory = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
@@ -244,6 +299,9 @@ export const ProductsPage: React.FC = () => {
     setRestockUnitCost(target ? String(target.purchaseCost) : '');
     setRestockDate(getTodayDhakaDate());
     setRestockNotes('');
+    setRestockLogExpense(true);
+    setRestockPayStatus('paid');
+    setRestockPaidAmount('');
     setRestockModalOpen(true);
   };
 
@@ -254,6 +312,19 @@ export const ProductsPage: React.FC = () => {
       return;
     }
     setRestockError(null);
+    const totalRestockCost =
+      Math.round(
+        Math.max(0, Number(restockQty) || 0) * Math.max(0, Number(restockUnitCost) || 0) * 100
+      ) / 100;
+    const parsedPaid =
+      restockPayStatus === 'paid'
+        ? totalRestockCost
+        : restockPayStatus === 'due'
+        ? 0
+        : restockPaidAmount.trim() === ''
+        ? undefined
+        : Math.max(0, Number(restockPaidAmount) || 0);
+
     const parsed = productRestockSchema.safeParse({
       quantityAdded: restockQty,
       variantColor: restockColor,
@@ -261,6 +332,9 @@ export const ProductsPage: React.FC = () => {
       unitCost: restockUnitCost ? Number(restockUnitCost) : undefined,
       date: restockDate,
       notes: restockNotes,
+      logExpense: totalRestockCost > 0 ? restockLogExpense : false,
+      expensePaymentStatus: restockPayStatus,
+      ...(parsedPaid !== undefined ? { expensePaidAmount: parsedPaid } : {}),
     });
     if (!parsed.success) {
       setRestockError(parsed.error.issues[0]?.message || 'Check restock inputs.');
@@ -324,6 +398,12 @@ export const ProductsPage: React.FC = () => {
     try {
       await dbService.deleteProduct(user, product);
       setConfirmDeleteId(null);
+      setSelectedProductIds((prev) => {
+        if (!prev.has(product.id)) return prev;
+        const next = new Set(prev);
+        next.delete(product.id);
+        return next;
+      });
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to delete product.');
     } finally {
@@ -331,11 +411,100 @@ export const ProductsPage: React.FC = () => {
     }
   };
 
+  const handleBulkDeleteProducts = async () => {
+    if (!user || selectedProducts.length === 0) return;
+    setActionError(null);
+    setBulkDeleting(true);
+    let deletedCount = 0;
+    try {
+      for (const prod of selectedProducts) {
+        await dbService.deleteProduct(user, prod);
+        deletedCount += 1;
+      }
+      setSelectedProductIds(new Set());
+      setConfirmBulkDelete(false);
+      setActionNotice(`Deleted ${deletedCount} selected product${deletedCount === 1 ? '' : 's'}.`);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : `Deleted ${deletedCount} item(s), then encountered an error.`
+      );
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
+  const handleSendSelectedToPathao = () => {
+    if (selectedProducts.length === 0) return;
+    const totalAmount = Math.round(
+      selectedProducts.reduce((sum, p) => sum + (Number(p.sellingPrice) || 0), 0)
+    );
+    const desc = selectedProducts
+      .map((p) => (p.sku ? `${p.name} (${p.sku})` : p.name))
+      .join(', ')
+      .slice(0, 300);
+    setPathaoSeed({
+      merchantOrderId:
+        selectedProducts.length === 1 && selectedProducts[0].sku
+          ? selectedProducts[0].sku.slice(0, 28)
+          : generateSafeId('ORD').slice(0, 20),
+      itemDescription: desc,
+      itemQuantity: Math.max(1, selectedProducts.length),
+      amountToCollect: Math.max(0, totalAmount),
+      itemWeight: 0.5,
+    });
+    setPathaoModalOpen(true);
+  };
+
   return (
     <DashboardShell
       businessName={businessName}
       headerAction={
         <div className="flex flex-wrap items-center gap-2">
+          {selectedProducts.length > 0 && activeTab === 'inventory' && (
+            <>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                className="min-h-[40px] md:min-h-0"
+                onClick={handleSendSelectedToPathao}
+              >
+                <Truck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                <span>Send to Pathao ({selectedProducts.length})</span>
+              </Button>
+              {confirmBulkDelete ? (
+                <div className="inline-flex items-center gap-1.5 px-2.5 min-h-[36px] rounded-lg bg-red-50 dark:bg-red-500/10 border border-red-300 dark:border-red-500/40 text-xs">
+                  <button
+                    type="button"
+                    disabled={bulkDeleting}
+                    onClick={() => void handleBulkDeleteProducts()}
+                    className="font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    {bulkDeleting ? 'Deleting...' : `Confirm Delete (${selectedProducts.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkDeleting}
+                    onClick={() => setConfirmBulkDelete(false)}
+                    className="text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+                  >
+                    {t.common.no}
+                  </button>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  className="min-h-[40px] md:min-h-0 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/10"
+                  onClick={() => setConfirmBulkDelete(true)}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete ({selectedProducts.length})</span>
+                </Button>
+              )}
+            </>
+          )}
           <Button
             variant="secondary"
             size="sm"
@@ -483,6 +652,80 @@ export const ProductsPage: React.FC = () => {
               </select>
             </Card>
 
+            {/* Selection Top Bar (Delete + Send to Pathao + Export CSV) */}
+            {selectedProducts.length > 0 && (
+              <Card className="p-3 sm:p-3.5 border-[#22c55e]/40 bg-emerald-50/70 dark:bg-[#22c55e]/5 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 text-xs">
+                  <span className="font-semibold font-mono tabular-nums text-emerald-700 dark:text-[#4ade80]">
+                    {selectedProducts.length} product{selectedProducts.length === 1 ? '' : 's'} selected
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedProductIds(new Set());
+                      setConfirmBulkDelete(false);
+                    }}
+                    className="text-[11px] text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 underline cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleSendSelectedToPathao}
+                  >
+                    <Truck className="w-3.5 h-3.5" />
+                    <span>Send to Pathao ({selectedProducts.length})</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => exportProductsCsv(selectedProducts)}
+                  >
+                    <Download className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                    <span>Export CSV ({selectedProducts.length})</span>
+                  </Button>
+                  {confirmBulkDelete ? (
+                    <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-red-50 dark:bg-red-500/15 border border-red-300 dark:border-red-500/40 text-xs">
+                      <span className="font-medium text-red-700 dark:text-red-300">
+                        Delete {selectedProducts.length}?
+                      </span>
+                      <button
+                        type="button"
+                        disabled={bulkDeleting}
+                        onClick={() => void handleBulkDeleteProducts()}
+                        className="font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer disabled:opacity-50"
+                      >
+                        {bulkDeleting ? 'Deleting...' : t.common.delete}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={bulkDeleting}
+                        onClick={() => setConfirmBulkDelete(false)}
+                        className="text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+                      >
+                        {t.common.no}
+                      </button>
+                    </div>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      className="text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/10"
+                      onClick={() => setConfirmBulkDelete(true)}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete Selected ({selectedProducts.length})</span>
+                    </Button>
+                  )}
+                </div>
+              </Card>
+            )}
+
             {/* Inventory Table */}
             <Card className="overflow-hidden">
               {loading ? (
@@ -515,15 +758,46 @@ export const ProductsPage: React.FC = () => {
                 </div>
               ) : (
                 <>
+                  {/* Mobile Select All Header */}
+                  <div className="md:hidden px-4 py-2.5 border-b border-zinc-200 dark:border-[#27272a] bg-zinc-50 dark:bg-[#121214] flex items-center justify-between text-xs">
+                    <label className="inline-flex items-center gap-2 font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={allFilteredProductsSelected}
+                        onChange={toggleSelectAllProducts}
+                        className="w-4 h-4 rounded border-zinc-300 dark:border-[#27272a] accent-[#22c55e] cursor-pointer"
+                      />
+                      <span>Select All ({filteredProducts.length})</span>
+                    </label>
+                    {selectedProducts.length > 0 && (
+                      <span className="font-mono text-emerald-700 dark:text-[#4ade80]">
+                        {selectedProducts.length} selected
+                      </span>
+                    )}
+                  </div>
+
                   {/* Mobile Inventory Cards */}
                   <div className="md:hidden divide-y divide-zinc-200 dark:divide-[#27272a]">
                     {filteredProducts.map((prod) => {
                       const status = getStockStatus(prod);
                       const attrParts = renderAttributeSummary(prod);
                       const hasVariants = (prod.variants || []).length > 0;
+                      const isProdSelected = selectedProductIds.has(prod.id);
                       return (
-                        <div key={prod.id} className="p-4 space-y-3">
+                        <div
+                          key={prod.id}
+                          className={`p-4 space-y-3 transition-colors ${
+                            isProdSelected ? 'bg-[#22c55e]/5' : ''
+                          }`}
+                        >
                           <div className="flex items-start gap-3">
+                            <input
+                              type="checkbox"
+                              checked={isProdSelected}
+                              onChange={() => toggleSelectOneProduct(prod.id)}
+                              aria-label={`Select ${prod.name}`}
+                              className="mt-1 w-4 h-4 rounded border-zinc-300 dark:border-[#27272a] accent-[#22c55e] cursor-pointer shrink-0"
+                            />
                             {prod.thumbnailUrl ? (
                               <button
                                 type="button"
@@ -714,6 +988,15 @@ export const ProductsPage: React.FC = () => {
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="border-b border-zinc-200 dark:border-[#27272a] bg-zinc-50 dark:bg-[#121214] text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                          <th className="py-3 px-3 w-10">
+                            <input
+                              type="checkbox"
+                              checked={allFilteredProductsSelected}
+                              onChange={toggleSelectAllProducts}
+                              aria-label="Select all visible products"
+                              className="w-4 h-4 rounded border-zinc-300 dark:border-[#27272a] accent-[#22c55e] cursor-pointer"
+                            />
+                          </th>
                           <th className="py-3 px-4">{t.products.photo}</th>
                           <th className="py-3 px-4">{t.products.productSku}</th>
                           <th className="py-3 px-4 text-right">{t.products.cost}</th>
@@ -728,11 +1011,23 @@ export const ProductsPage: React.FC = () => {
                           const status = getStockStatus(prod);
                           const attrParts = renderAttributeSummary(prod);
                           const hasVariants = (prod.variants || []).length > 0;
+                          const isProdSelected = selectedProductIds.has(prod.id);
                           return (
                             <tr
                               key={prod.id}
-                              className="hover:bg-zinc-50 dark:hover:bg-zinc-900/60 transition-colors"
+                              className={`hover:bg-zinc-50 dark:hover:bg-zinc-900/60 transition-colors ${
+                                isProdSelected ? 'bg-[#22c55e]/5' : ''
+                              }`}
                             >
+                              <td className="py-2.5 px-3 w-10">
+                                <input
+                                  type="checkbox"
+                                  checked={isProdSelected}
+                                  onChange={() => toggleSelectOneProduct(prod.id)}
+                                  aria-label={`Select ${prod.name}`}
+                                  className="w-4 h-4 rounded border-zinc-300 dark:border-[#27272a] accent-[#22c55e] cursor-pointer"
+                                />
+                              </td>
                               <td className="py-2.5 px-4 w-16">
                                 {prod.thumbnailUrl ? (
                                   <button
@@ -1232,6 +1527,77 @@ export const ProductsPage: React.FC = () => {
             placeholder="e.g., Factory batch #12 / Dhaka Chawk Bazar restock"
           />
 
+          {(Number(restockQty) || 0) > 0 && (Number(restockUnitCost) || 0) > 0 && (
+            <div className="p-3 rounded-lg bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] space-y-2.5">
+              <label className="flex items-start gap-2 text-xs text-zinc-800 dark:text-zinc-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={restockLogExpense}
+                  onChange={(e) => setRestockLogExpense(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded border-zinc-300 dark:border-[#27272a] accent-[#22c55e]"
+                />
+                <span>
+                  Auto-log restock cost to Business Expenses (
+                  <strong className="font-mono tabular-nums text-emerald-700 dark:text-[#4ade80]">
+                    {Math.round(
+                      (Number(restockQty) || 0) * (Number(restockUnitCost) || 0) * 100
+                    ) / 100}{' '}
+                    {selectedRestockProduct?.currency || defaultCurrency}
+                  </strong>
+                  )
+                </span>
+              </label>
+
+              {restockLogExpense && (
+                <div className="space-y-2 pl-6">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'paid', label: 'Paid' },
+                        { id: 'partial', label: 'Partial Paid' },
+                        { id: 'due', label: 'Due' },
+                      ] as const
+                    ).map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => setRestockPayStatus(st.id)}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md border cursor-pointer transition-colors ${
+                          restockPayStatus === st.id
+                            ? st.id === 'paid'
+                              ? 'bg-[#22c55e]/15 border-[#22c55e] text-emerald-700 dark:text-[#4ade80]'
+                              : st.id === 'partial'
+                              ? 'bg-amber-500/15 border-amber-500 text-amber-700 dark:text-amber-300'
+                              : 'bg-red-500/15 border-red-500 text-red-700 dark:text-red-300'
+                            : 'bg-white dark:bg-[#121214] border-zinc-200 dark:border-[#27272a] text-zinc-700 dark:text-zinc-300'
+                        }`}
+                      >
+                        {st.label}
+                      </button>
+                    ))}
+                  </div>
+                  {restockPayStatus === 'partial' && (
+                    <Input
+                      label={`Paid Amount (${selectedRestockProduct?.currency || defaultCurrency})`}
+                      type="number"
+                      min="0"
+                      max={
+                        Math.round(
+                          (Number(restockQty) || 0) * (Number(restockUnitCost) || 0) * 100
+                        ) / 100
+                      }
+                      step="0.01"
+                      value={restockPaidAmount}
+                      onChange={(e) => setRestockPaidAmount(e.target.value)}
+                      placeholder="Enter paid amount"
+                      className="font-mono"
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {selectedRestockProduct && (
             <div className="p-3 rounded-lg bg-emerald-50/70 dark:bg-[#22c55e]/10 border border-emerald-200 dark:border-[#22c55e]/30 flex items-center justify-between text-xs">
               <span className="text-zinc-700 dark:text-zinc-300">
@@ -1266,6 +1632,26 @@ export const ProductsPage: React.FC = () => {
           items={lightboxItems}
           initialIndex={0}
           onClose={() => setLightboxItems(null)}
+        />
+      )}
+
+      {user && (
+        <PathaoDispatchModal
+          open={pathaoModalOpen}
+          user={user}
+          prefillParcelSeed={pathaoSeed}
+          onClose={() => {
+            setPathaoModalOpen(false);
+            setPathaoSeed(null);
+          }}
+          onSuccess={(result) => {
+            setSelectedProductIds(new Set());
+            setActionNotice(
+              result.mode === 'api'
+                ? `${t.pathao.dispatchSuccessPrefix} ${result.consignmentId}`
+                : t.pathao.queueSuccessMsg
+            );
+          }}
         />
       )}
     </DashboardShell>

@@ -47,6 +47,8 @@ export const expenseSchema = z
     photographerName: z.string().trim().max(120).default(''),
     studioName: z.string().trim().max(120).default(''),
     vendorOrCourier: z.string().trim().max(160).default(''),
+    sourceProductId: z.string().trim().max(128).default(''),
+    sourceStockLogId: z.string().trim().max(128).default(''),
   })
   .refine(
     (data) => data.paidAmount === undefined || data.paidAmount <= data.amount + 0.01,
@@ -62,6 +64,39 @@ export const expenseSchema = z
       path: ['dueAmount'],
     }
   );
+
+export const expenseImportRowSchema = z.object({
+  mode: z.enum(['business', 'personal']).default('business'),
+  title: z.string().trim().min(1, 'Expense title is required.').max(200),
+  description: z.string().trim().max(4000).default(''),
+  category: z.string().trim().min(1).max(64).default('operations_packaging'),
+  amount: z.coerce.number().min(0).max(999999999),
+  paidAmount: z.coerce.number().min(0).max(999999999).optional(),
+  dueAmount: z.coerce.number().min(0).max(999999999).optional(),
+  paymentStatus: z.enum(['paid', 'partial', 'due']).optional(),
+  quantity: z.coerce.number().min(0).max(9999999).default(0),
+  unitPrice: z.coerce.number().min(0).max(999999999).default(0),
+  currency: z.enum(['BDT', 'USD']).default('BDT'),
+  date: z
+    .string()
+    .trim()
+    .refine((v) => /^\d{4}-\d{2}-\d{2}$/.test(v), 'Use YYYY-MM-DD date format.'),
+  paymentMethod: z
+    .enum(['bKash', 'Nagad', 'Rocket', 'Bank Transfer', 'Cash', 'Card'])
+    .default('Cash'),
+  adAccountId: z.string().trim().max(120).default(''),
+  campaignName: z.string().trim().max(160).default(''),
+  partnerOrAgency: z.string().trim().max(160).default(''),
+  modelName: z.string().trim().max(120).default(''),
+  photographerName: z.string().trim().max(120).default(''),
+  studioName: z.string().trim().max(120).default(''),
+  vendorOrCourier: z.string().trim().max(160).default(''),
+});
+
+export const expenseImportBatchSchema = z.object({
+  businessId: z.string().max(128).optional(),
+  rows: z.array(expenseImportRowSchema).min(1, 'Select at least 1 expense row to import.').max(500),
+});
 
 export const expenseCategorySchema = z.object({
   mode: z.enum(['business', 'personal']),
@@ -119,6 +154,9 @@ export const productSchema = z.object({
   notes: z.string().trim().max(4000).default(''),
   variants: z.array(productColorVariantSchema).max(40).default([]),
   attributes: productAttributesSchema,
+  logInitialExpense: z.boolean().optional().default(true),
+  initialExpensePaymentStatus: z.enum(['paid', 'partial', 'due']).optional().default('paid'),
+  initialExpensePaidAmount: z.coerce.number().min(0).max(999999999).optional(),
 });
 
 export const productRestockSchema = z.object({
@@ -135,6 +173,9 @@ export const productRestockSchema = z.object({
     .trim()
     .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD restock date format.'),
   notes: z.string().trim().max(400).default(''),
+  logExpense: z.boolean().optional().default(true),
+  expensePaymentStatus: z.enum(['paid', 'partial', 'due']).optional().default('paid'),
+  expensePaidAmount: z.coerce.number().min(0).max(999999999).optional(),
 });
 
 export const customerOrderItemSchema = z.object({
@@ -226,6 +267,10 @@ export const customerSchema = z.object({
       'rejected',
     ])
     .default('pending'),
+  returnReason: z.string().trim().max(500).default(''),
+  source: z.enum(['manual', 'csv', 'website']).default('manual'),
+  approvalStatus: z.enum(['approved', 'pending_approval', 'rejected']).default('approved'),
+  externalOrderId: z.string().trim().max(120).default(''),
   notes: z.string().trim().max(1000).default(''),
 });
 
@@ -235,6 +280,11 @@ export const customerImportRowSchema = z.object({
     .string()
     .trim()
     .refine((v) => !v || /^\d{4}-\d{2}-\d{2}$/.test(v), 'Use YYYY-MM-DD order date format.')
+    .default(''),
+  bookedDate: z
+    .string()
+    .trim()
+    .refine((v) => !v || /^\d{4}-\d{2}-\d{2}$/.test(v), 'Use YYYY-MM-DD booked date format.')
     .default(''),
   name: z.string().trim().min(1, 'Customer name is required.').max(140),
   phone: z
@@ -271,6 +321,7 @@ export const customerImportRowSchema = z.object({
   productSize: z.string().trim().max(40).default(''),
   quantity: z.coerce.number().min(1).max(99999).default(1),
   unitPrice: z.coerce.number().min(0).max(999999999).default(0),
+  items: z.array(customerOrderItemSchema).max(30).optional(),
   deliveryCharge: z.coerce.number().min(0).max(999999999).default(0),
   amountToCollect: z.coerce.number().min(0).max(999999999).default(0),
   paidAmount: z.coerce.number().min(0).max(999999999).optional(),
@@ -290,6 +341,7 @@ export const customerImportRowSchema = z.object({
       'rejected',
     ])
     .default('pending'),
+  returnReason: z.string().trim().max(500).default(''),
   orderDetails: z.string().trim().max(500).default(''),
   notes: z.string().trim().max(1000).default(''),
 });
@@ -326,27 +378,40 @@ export const businessProfileSchema = z.object({
     .max(140, 'Business name must be 140 characters or fewer.'),
 });
 
-export const businessPartnerSchema = z.object({
-  name: z.string().trim().min(1, 'Partner name is required.').max(140),
-  phone: z.string().trim().max(40).default(''),
-  sharePercent: z.coerce
-    .number()
-    .min(0, 'Share % cannot be negative.')
-    .max(100, 'Share % cannot exceed 100.')
-    .default(0),
-  investedAmount: z.coerce
-    .number()
-    .min(0, 'Invested amount cannot be negative.')
-    .max(999999999)
-    .default(0),
-  dueAmount: z.coerce
-    .number()
-    .min(0, 'Due amount cannot be negative.')
-    .max(999999999)
-    .default(0),
-  currency: z.enum(['BDT', 'USD']).default('BDT'),
-  notes: z.string().trim().max(1000).default(''),
-});
+export const businessPartnerSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Partner name is required.').max(140),
+    phone: z.string().trim().max(40).default(''),
+    sharePercent: z.coerce
+      .number()
+      .min(0, 'Share % cannot be negative.')
+      .max(100, 'Share % cannot exceed 100.')
+      .default(0),
+    investedAmount: z.coerce
+      .number()
+      .min(0, 'Invested amount cannot be negative.')
+      .max(999999999)
+      .default(0),
+    paidAmount: z.coerce
+      .number()
+      .min(0, 'Paid amount cannot be negative.')
+      .max(999999999)
+      .optional(),
+    dueAmount: z.coerce
+      .number()
+      .min(0, 'Due amount cannot be negative.')
+      .max(999999999)
+      .default(0),
+    currency: z.enum(['BDT', 'USD']).default('BDT'),
+    notes: z.string().trim().max(1000).default(''),
+  })
+  .refine(
+    (data) => data.paidAmount === undefined || data.paidAmount <= data.investedAmount + 0.01,
+    {
+      message: 'Paid amount cannot exceed total investment amount.',
+      path: ['paidAmount'],
+    }
+  );
 
 export const personalLoanSchema = z
   .object({
@@ -463,13 +528,28 @@ export const receiptTemplateSchema = z.object({
   logoDataUrl: z.string().max(80000).default(''),
   logoSize: z.enum(['sm', 'md', 'lg']),
   logoPosition: z.enum(['left', 'center']),
-  textStyle: z.enum(['modern_sans', 'classic_serif', 'mono_thermal']),
+  textStyle: z.enum([
+    'modern_sans',
+    'classic_serif',
+    'mono_thermal',
+    'editorial_display',
+    'compact_grotesk',
+    'bangla_clean',
+  ]),
   fontSizeScale: z.enum(['sm', 'md', 'lg']),
   accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Choose a valid 6-digit hex accent color.'),
   headerBgColor: z
     .string()
     .regex(/^#[0-9a-fA-F]{6}$/, 'Choose a valid 6-digit hex header background color.'),
-  paperStyle: z.enum(['a4_clean', 'pos_thermal', 'dark_luxury']),
+  paperStyle: z.enum([
+    'a4_clean',
+    'a5_half',
+    'pos_thermal',
+    'thermal_58mm',
+    'sticker_4x6',
+    'sticker_3x2',
+    'dark_luxury',
+  ]),
   footerNote: z.string().trim().max(400).default(''),
 });
 
@@ -517,6 +597,13 @@ export const customerReceiptSchema = receiptTemplateSchema.extend({
   grandTotal: z.coerce.number().min(0).max(999999999),
   paidAmount: z.coerce.number().min(0).max(999999999),
   dueAmount: z.coerce.number().min(0).max(999999999),
+  isCourierSticker: z.boolean().optional().default(false),
+  pathaoConsignmentId: z.string().trim().max(100).default(''),
+  pathaoOrderId: z.string().trim().max(100).default(''),
+  recipientZone: z.string().trim().max(80).default(''),
+  recipientArea: z.string().trim().max(80).default(''),
+  itemQuantity: z.coerce.number().int().min(1).max(99999).default(1),
+  itemWeight: z.coerce.number().min(0.1).max(500).default(0.5),
 });
 
 export const userProfileSchema = z.object({
@@ -562,7 +649,71 @@ export const resetPasswordWithCodeSchema = z
     path: ['confirmPassword'],
   });
 
+export const websiteIntegrationSchema = z.object({
+  name: z.string().trim().min(1, 'Website store name is required.').max(120),
+  businessId: z.string().trim().max(128).default(''),
+  platform: z.enum(['woocommerce', 'shopify', 'custom_webhook']).default('woocommerce'),
+  websiteUrl: z
+    .string()
+    .trim()
+    .max(240)
+    .refine((v) => !v || /^https?:\/\//i.test(v), 'Website URL must start with http:// or https://')
+    .default(''),
+  autoApprove: z.boolean().default(false),
+  isActive: z.boolean().default(true),
+});
+
+export const websiteOrderWebhookSchema = z.object({
+  externalOrderId: z.string().trim().max(120).optional().default(''),
+  customerName: z.string().trim().min(1, 'Customer name is required.').max(140),
+  phone: z
+    .string()
+    .trim()
+    .refine((val) => isValidBdPhone(val), {
+      message: 'Valid BD phone number (+8801XXXXXXXXX or 01XXXXXXXXX) is required.',
+    })
+    .transform((val) => normalizeBdPhone(val)),
+  email: z.string().trim().max(140).optional().default(''),
+  address: z.string().trim().max(240).optional().default(''),
+  district: z.string().trim().max(80).optional().default('Dhaka'),
+  zone: z.string().trim().max(80).optional().default(''),
+  area: z.string().trim().max(80).optional().default(''),
+  orderDate: z
+    .string()
+    .trim()
+    .refine((v) => !v || /^\d{4}-\d{2}-\d{2}$/.test(v), 'Use YYYY-MM-DD order date format.')
+    .optional()
+    .default(''),
+  deliveryCharge: z.coerce.number().min(0).max(999999999).optional().default(0),
+  paidAmount: z.coerce.number().min(0).max(999999999).optional().default(0),
+  items: z
+    .array(
+      z.object({
+        productId: z.string().trim().max(128).optional().default(''),
+        productName: z.string().trim().min(1).max(160),
+        productColor: z.string().trim().max(60).optional().default(''),
+        productSize: z.string().trim().max(40).optional().default(''),
+        quantity: z.coerce.number().min(1).max(99999).default(1),
+        unitPrice: z.coerce.number().min(0).max(999999999).default(0),
+      })
+    )
+    .min(1, 'At least one order item is required.')
+    .max(30),
+  orderDetails: z.string().trim().max(500).optional().default(''),
+  notes: z.string().trim().max(1000).optional().default(''),
+});
+
+export const fraudThresholdSchema = z.object({
+  fraudThresholdPercent: z.coerce.number().min(1).max(100),
+});
+
+export const phoneCheckSchema = z.object({
+  phone: z.string().trim().min(8).max(32),
+  businessId: z.string().trim().max(128).optional(),
+});
+
 export type ExpenseFormValues = z.infer<typeof expenseSchema>;
+export type ExpenseImportRowInput = z.infer<typeof expenseImportRowSchema>;
 export type ProductFormValues = z.infer<typeof productSchema>;
 export type ProductRestockFormValues = z.infer<typeof productRestockSchema>;
 export type CustomerFormValues = z.infer<typeof customerSchema>;
@@ -574,3 +725,5 @@ export type SettingsFormValues = z.infer<typeof settingsSchema>;
 export type ReceiptTemplateFormValues = z.infer<typeof receiptTemplateSchema>;
 export type CustomerReceiptFormValues = z.infer<typeof customerReceiptSchema>;
 export type CustomerImportRowInput = z.infer<typeof customerImportRowSchema>;
+export type WebsiteIntegrationFormValues = z.infer<typeof websiteIntegrationSchema>;
+

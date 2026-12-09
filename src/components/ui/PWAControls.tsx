@@ -83,7 +83,7 @@ export const PWAInstallButton: React.FC<{ className?: string }> = ({ className =
       <button
         type="button"
         onClick={handleCopyUrl}
-        className="w-full flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium bg-[#18181b] hover:bg-zinc-800 border border-[#27272a] text-zinc-200 rounded-md transition-colors cursor-pointer"
+        className="w-full flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium bg-zinc-100 dark:bg-[#18181b] hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-[#27272a] text-zinc-800 dark:text-zinc-200 rounded-md transition-colors cursor-pointer"
       >
         {copiedUrl ? (
           <>
@@ -132,7 +132,7 @@ export const PWAInstallButton: React.FC<{ className?: string }> = ({ className =
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
                   aria-label="Close"
-                  className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100 rounded-lg cursor-pointer"
+                  className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 rounded-lg cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -196,7 +196,7 @@ export const PWAInstallButton: React.FC<{ className?: string }> = ({ className =
                 type="button"
                 onClick={() => setShowBrowserGuide(false)}
                 aria-label="Close"
-                className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100 rounded-lg cursor-pointer"
+                className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 rounded-lg cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>

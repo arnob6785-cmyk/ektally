@@ -16,10 +16,8 @@ import {
 import {
   downloadCustomerImportSampleCsv,
   formatMoney,
-  getTodayDhakaDate,
-  normalizeImportedOrderStatus,
-  parseCsvText,
 } from '../../lib/utils';
+import { parseCustomerOrdersCsvText } from '../../lib/businessCalc';
 import { Button, Modal } from '../ui';
 
 interface CustomerCsvImportModalProps {
@@ -35,195 +33,56 @@ interface ParsedCsvRowPreview {
   rawPhone: string;
   rawDistrict: string;
   rawProduct: string;
+  rawStatus: string;
+  rawReturnReason: string;
   rawCollect: number;
   valid: boolean;
   error?: string;
   data?: CustomerImportRowInput;
 }
 
-function normalizeHeaderKey(header: string): string {
-  return header
-    .toLowerCase()
-    .replace(/\(\*\)/g, '')
-    .replace(/[^a-z0-9]/g, '');
-}
-
-const COLUMN_ALIASES: Record<string, string[]> = {
-  serialNumber: ['serialnumber', 'serial', 'sl', 'slno', 'serialno'],
-  orderDate: ['orderdate', 'date'],
-  name: ['recipientname', 'customername', 'name', 'customer', 'fullname'],
-  phone: ['recipientphone', 'phone', 'phonenumber', 'mobile', 'mobilenumber', 'contact'],
-  email: ['email', 'emailaddress'],
-  district: ['recipientcity', 'district', 'city', 'location'],
-  zone: ['recipientzone', 'zone', 'thana', 'upazila'],
-  area: ['recipientarea', 'area'],
-  address: ['recipientaddress', 'address', 'deliveryaddress', 'fulladdress'],
-  itemType: ['itemtype', 'type'],
-  storeName: ['storename', 'store'],
-  merchantOrderId: ['merchantorderid', 'orderid', 'invoiceid', 'reference'],
-  itemWeight: ['itemweight', 'weight', 'kg'],
-  productName: ['productname', 'product', 'item', 'itemdesc', 'itemdescription', 'items'],
-  productColor: ['productcolor', 'color', 'colour', 'variant'],
-  productSize: ['productsize', 'size'],
-  quantity: ['itemquantity', 'quantity', 'qty', 'pcs'],
-  unitPrice: ['unitprice', 'price', 'tkperproduct', 'rate'],
-  deliveryCharge: ['deliverycharge', 'deliveryfee', 'delivery', 'shipping'],
-  amountToCollect: ['amounttocollect', 'cod', 'codamount', 'total', 'ordertotal', 'collect'],
-  paidAmount: ['paidtk', 'paidamount', 'paid'],
-  dueAmount: ['duetk', 'dueamount', 'due'],
-  orderStatus: ['orderstatus', 'status'],
-  notes: ['specialinstruction', 'notes', 'note', 'instruction', 'remarks'],
-};
-
-function findColumnIndex(normalizedHeaders: string[], targetField: string): number {
-  const aliases = COLUMN_ALIASES[targetField] || [];
-  for (const alias of aliases) {
-    const exactIdx = normalizedHeaders.indexOf(alias);
-    if (exactIdx !== -1) return exactIdx;
-  }
-  for (const alias of aliases) {
-    const partialIdx = normalizedHeaders.findIndex((h) => h.includes(alias));
-    if (partialIdx !== -1) return partialIdx;
-  }
-  return -1;
-}
-
-function parseNumberLoose(raw: string, fallback = 0): number {
-  const cleaned = String(raw || '')
-    .replace(/[৳$,\s]/g, '')
-    .trim();
-  if (!cleaned) return fallback;
-  const num = Number(cleaned);
-  return Number.isFinite(num) ? num : fallback;
-}
-
-function normalizeDateLoose(raw: string): string {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return getTodayDhakaDate();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
-  const dmy = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
-  if (dmy) {
-    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
-  }
-  return getTodayDhakaDate();
-}
-
 function buildCsvPreviewRows(rawCsv: string): {
-  headersDetected: string[];
   rows: ParsedCsvRowPreview[];
+  skippedErrors: Array<{ rowNumber: number; reason: string }>;
 } {
-  const matrix = parseCsvText(rawCsv);
-  if (matrix.length < 2) {
-    return { headersDetected: matrix[0] || [], rows: [] };
+  if (!rawCsv.trim()) {
+    return { rows: [], skippedErrors: [] };
   }
-
-  const rawHeaders = matrix[0];
-  const normHeaders = rawHeaders.map(normalizeHeaderKey);
-  const idxMap: Record<string, number> = {};
-  for (const field of Object.keys(COLUMN_ALIASES)) {
-    idxMap[field] = findColumnIndex(normHeaders, field);
-  }
-
-  const getCell = (row: string[], field: string): string => {
-    const idx = idxMap[field];
-    if (idx === undefined || idx < 0 || idx >= row.length) return '';
-    return String(row[idx] ?? '').trim();
-  };
-
-  const previews: ParsedCsvRowPreview[] = [];
-  for (let r = 1; r < matrix.length; r += 1) {
-    const line = matrix[r];
-    if (!line || line.every((cell) => !cell.trim())) continue;
-
-    // Skip summary TOTAL row if re-importing an EkTally export CSV
-    const firstColUpper = String(line[0] || '').trim().toUpperCase();
-    if (firstColUpper === 'TOTAL' || firstColUpper === 'TOTAL SPENT SUM') {
-      continue;
-    }
-
-    const rawName = getCell(line, 'name');
-    const rawPhone = getCell(line, 'phone');
-    const rawDistrict = getCell(line, 'district') || 'Dhaka';
-    const rawZone = getCell(line, 'zone');
-    const rawArea = getCell(line, 'area');
-    const rawAddress = getCell(line, 'address');
-    const rawProduct = getCell(line, 'productName');
-    const rawColor = getCell(line, 'productColor');
-    const rawSize = getCell(line, 'productSize');
-    const qty = Math.max(1, Math.round(parseNumberLoose(getCell(line, 'quantity'), 1)));
-    const unitPrice = Math.max(0, parseNumberLoose(getCell(line, 'unitPrice'), 0));
-    const deliveryCharge = Math.max(0, parseNumberLoose(getCell(line, 'deliveryCharge'), 0));
-    const amountToCollectRaw = Math.max(0, parseNumberLoose(getCell(line, 'amountToCollect'), 0));
-    const amountToCollect =
-      amountToCollectRaw > 0
-        ? amountToCollectRaw
-        : unitPrice > 0
-        ? Math.round((qty * unitPrice + deliveryCharge) * 100) / 100
-        : 0;
-
-    const paidRawStr = getCell(line, 'paidAmount');
-    const dueRawStr = getCell(line, 'dueAmount');
-    const orderStatus = normalizeImportedOrderStatus(getCell(line, 'orderStatus'));
-    const rawSerial = Math.max(0, Math.round(parseNumberLoose(getCell(line, 'serialNumber'), 0)));
-    const itemTypeRaw = getCell(line, 'itemType').toLowerCase();
-    const itemWeight = Math.max(0.1, parseNumberLoose(getCell(line, 'itemWeight'), 0.5));
-
-    const candidate = {
-      serialNumber: rawSerial,
-      orderDate: normalizeDateLoose(getCell(line, 'orderDate')),
-      name: rawName,
-      phone: rawPhone,
-      numberOption: 'Call / Phone' as const,
-      email: getCell(line, 'email'),
-      address: rawAddress,
-      district: rawDistrict,
-      zone: rawZone,
-      area: rawArea,
-      itemType: itemTypeRaw === 'document' ? ('document' as const) : ('parcel' as const),
-      storeName: getCell(line, 'storeName'),
-      merchantOrderId: getCell(line, 'merchantOrderId'),
-      itemWeight,
-      productName: rawProduct,
-      productColor: rawColor,
-      productSize: rawSize,
-      quantity: qty,
-      unitPrice,
-      deliveryCharge,
-      amountToCollect,
-      ...(paidRawStr !== '' ? { paidAmount: Math.max(0, parseNumberLoose(paidRawStr, 0)) } : {}),
-      ...(dueRawStr !== '' ? { dueAmount: Math.max(0, parseNumberLoose(dueRawStr, 0)) } : {}),
-      orderStatus,
-      orderDetails: '',
-      notes: getCell(line, 'notes'),
-    };
-
-    const parsed = customerImportRowSchema.safeParse(candidate);
-    if (parsed.success) {
-      previews.push({
-        rowIndex: r + 1,
-        rawName: parsed.data.name,
-        rawPhone: parsed.data.phone,
-        rawDistrict: parsed.data.district,
-        rawProduct: parsed.data.productName || '—',
-        rawCollect: parsed.data.amountToCollect,
+  const parsedCsv = parseCustomerOrdersCsvText(rawCsv);
+  const rows: ParsedCsvRowPreview[] = parsedCsv.rows.map((candidate, idx) => {
+    const validated = customerImportRowSchema.safeParse(candidate);
+    if (validated.success) {
+      return {
+        rowIndex: idx + 1,
+        rawName: validated.data.name,
+        rawPhone: validated.data.phone,
+        rawDistrict: validated.data.district,
+        rawProduct: validated.data.productName || '—',
+        rawStatus: validated.data.orderStatus || 'pending',
+        rawReturnReason: validated.data.returnReason || '',
+        rawCollect: validated.data.amountToCollect,
         valid: true,
-        data: parsed.data,
-      });
-    } else {
-      previews.push({
-        rowIndex: r + 1,
-        rawName: rawName || '(Missing Name)',
-        rawPhone: rawPhone || '(Missing Phone)',
-        rawDistrict,
-        rawProduct: rawProduct || '—',
-        rawCollect: amountToCollect,
-        valid: false,
-        error: parsed.error.issues[0]?.message || 'Invalid customer row',
-      });
+        data: validated.data,
+      };
     }
-  }
+    return {
+      rowIndex: idx + 1,
+      rawName: candidate.name || '(Missing Name)',
+      rawPhone: candidate.phone || '(Missing Phone)',
+      rawDistrict: candidate.district || 'Dhaka',
+      rawProduct: candidate.productName || '—',
+      rawStatus: candidate.orderStatus || 'pending',
+      rawReturnReason: candidate.returnReason || '',
+      rawCollect: candidate.amountToCollect || 0,
+      valid: false,
+      error: validated.error.issues[0]?.message || 'Invalid customer row',
+    };
+  });
 
-  return { headersDetected: rawHeaders, rows: previews };
+  return {
+    rows,
+    skippedErrors: parsedCsv.skippedErrors,
+  };
 }
 
 export const CustomerCsvImportModal: React.FC<CustomerCsvImportModalProps> = ({
@@ -249,7 +108,7 @@ export const CustomerCsvImportModal: React.FC<CustomerCsvImportModalProps> = ({
         .map((r) => r.data),
     [preview.rows]
   );
-  const invalidCount = preview.rows.length - validRows.length;
+  const invalidCount = preview.rows.length - validRows.length + preview.skippedErrors.length;
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -355,7 +214,7 @@ export const CustomerCsvImportModal: React.FC<CustomerCsvImportModalProps> = ({
           />
         </div>
 
-        {preview.rows.length > 0 && (
+        {(preview.rows.length > 0 || preview.skippedErrors.length > 0) && (
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-3">
@@ -371,59 +230,82 @@ export const CustomerCsvImportModal: React.FC<CustomerCsvImportModalProps> = ({
                 )}
               </div>
               <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
-                Columns detected: {preview.headersDetected.length}
+                Lossless 30-column round-trip active
               </span>
             </div>
 
-            <div className="max-h-64 overflow-y-auto overflow-x-auto rounded-xl border border-zinc-200 dark:border-[#27272a]">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead className="sticky top-0 bg-zinc-100 dark:bg-[#121214] border-b border-zinc-200 dark:border-[#27272a] text-zinc-600 dark:text-zinc-400">
-                  <tr>
-                    <th className="py-2 px-3">Row</th>
-                    <th className="py-2 px-3">Customer</th>
-                    <th className="py-2 px-3">BD Phone</th>
-                    <th className="py-2 px-3">District</th>
-                    <th className="py-2 px-3">Product</th>
-                    <th className="py-2 px-3 text-right">COD (৳)</th>
-                    <th className="py-2 px-3">Validation</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-zinc-200 dark:divide-[#27272a]">
-                  {preview.rows.slice(0, 100).map((row) => (
-                    <tr
-                      key={row.rowIndex}
-                      className={row.valid ? '' : 'bg-red-500/5 text-red-700 dark:text-red-300'}
-                    >
-                      <td className="py-2 px-3 font-mono text-zinc-500">#{row.rowIndex}</td>
-                      <td className="py-2 px-3 font-medium">{row.rawName}</td>
-                      <td className="py-2 px-3 font-mono">{row.rawPhone}</td>
-                      <td className="py-2 px-3">{row.rawDistrict}</td>
-                      <td className="py-2 px-3 max-w-[160px] truncate">{row.rawProduct}</td>
-                      <td className="py-2 px-3 font-mono text-right">
-                        {row.rawCollect > 0 ? formatMoney(row.rawCollect, 'BDT') : '—'}
-                      </td>
-                      <td className="py-2 px-3">
-                        {row.valid ? (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-[#4ade80] font-medium">
-                            <CheckCircle2 className="w-3 h-3" />
-                            <span>Ready</span>
-                          </span>
-                        ) : (
-                          <span className="text-[11px] text-red-600 dark:text-red-400">
-                            {row.error}
-                          </span>
-                        )}
-                      </td>
+            {preview.skippedErrors.length > 0 && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-200 space-y-1">
+                {preview.skippedErrors.slice(0, 5).map((err) => (
+                  <p key={`${err.rowNumber}-${err.reason}`} className="font-mono text-[11px]">
+                    Row #{err.rowNumber}: {err.reason}
+                  </p>
+                ))}
+                {preview.skippedErrors.length > 5 && (
+                  <p className="text-[11px] opacity-80">
+                    +{preview.skippedErrors.length - 5} more skipped rows
+                  </p>
+                )}
+              </div>
+            )}
+
+            {preview.rows.length > 0 && (
+              <div className="max-h-64 overflow-y-auto overflow-x-auto rounded-xl border border-zinc-200 dark:border-[#27272a]">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="sticky top-0 bg-zinc-100 dark:bg-[#121214] border-b border-zinc-200 dark:border-[#27272a] text-zinc-600 dark:text-zinc-400">
+                    <tr>
+                      <th className="py-2 px-3">Row</th>
+                      <th className="py-2 px-3">Customer</th>
+                      <th className="py-2 px-3">BD Phone</th>
+                      <th className="py-2 px-3">District</th>
+                      <th className="py-2 px-3">Product / Status</th>
+                      <th className="py-2 px-3 text-right">COD (৳)</th>
+                      <th className="py-2 px-3">Validation</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-              {preview.rows.length > 100 && (
-                <p className="p-2 text-center text-[11px] text-zinc-500 dark:text-zinc-400 border-t border-zinc-200 dark:border-[#27272a]">
-                  Showing first 100 preview rows out of {preview.rows.length}.
-                </p>
-              )}
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-200 dark:divide-[#27272a]">
+                    {preview.rows.slice(0, 100).map((row) => (
+                      <tr
+                        key={row.rowIndex}
+                        className={row.valid ? '' : 'bg-red-500/5 text-red-700 dark:text-red-300'}
+                      >
+                        <td className="py-2 px-3 font-mono text-zinc-500">#{row.rowIndex}</td>
+                        <td className="py-2 px-3 font-medium">{row.rawName}</td>
+                        <td className="py-2 px-3 font-mono">{row.rawPhone}</td>
+                        <td className="py-2 px-3">{row.rawDistrict}</td>
+                        <td className="py-2 px-3 max-w-[200px]">
+                          <p className="truncate">{row.rawProduct}</p>
+                          <p className="text-[10px] text-zinc-500 dark:text-zinc-400 truncate">
+                            {row.rawStatus}
+                            {row.rawReturnReason ? ` · ${row.rawReturnReason}` : ''}
+                          </p>
+                        </td>
+                        <td className="py-2 px-3 font-mono text-right">
+                          {row.rawCollect > 0 ? formatMoney(row.rawCollect, 'BDT') : '—'}
+                        </td>
+                        <td className="py-2 px-3">
+                          {row.valid ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-[#4ade80] font-medium">
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>Ready</span>
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-red-600 dark:text-red-400">
+                              {row.error}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {preview.rows.length > 100 && (
+                  <p className="p-2 text-center text-[11px] text-zinc-500 dark:text-zinc-400 border-t border-zinc-200 dark:border-[#27272a]">
+                    Showing first 100 preview rows out of {preview.rows.length}.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         )}
 

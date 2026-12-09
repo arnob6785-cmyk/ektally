@@ -31,6 +31,7 @@ import {
   deletePartnerInDb,
   deletePathaoParcelInDb,
   deleteProductInDb,
+  deleteWebsiteIntegrationInDb,
   ensureWorkspaceDefaultsInDb,
   generateServerId,
   getAdminOverviewInDb,
@@ -42,14 +43,19 @@ import {
   getPartnerByIdInDb,
   getPathaoParcelByIdInDb,
   getProductByIdInDb,
+  getWebsiteIntegrationOwnedInDb,
   getWorkspaceSnapshotInDb,
+  insertExpenseBatchInDb,
   listCustomersInDb,
   listExpenseReceiptsInDb,
+  listExpensesInDb,
   listLoansInDb,
   listPartnersInDb,
+  listPathaoParcelsInDb,
   listProductPhotosInDb,
   listProductStockLogsInDb,
   type ProductColorVariant,
+  recomputePartnerSharesInDb,
   reconcileCustomerOrderInventoryInDb,
   renameBusinessInDb,
   restoreDefaultExpenseCategoriesInDb,
@@ -59,6 +65,7 @@ import {
   updateCustomerFieldsInDb,
   updateExpenseCategoryInDb,
   updateExpensePaymentInDb,
+  updateFraudThresholdInDb,
   updatePathaoParcelStatusInDb,
   upsertCourierIntegrationInDb,
   upsertCustomerInDb,
@@ -68,7 +75,14 @@ import {
   upsertPartnerInDb,
   upsertPathaoParcelInDb,
   upsertProductWithPhotosInDb,
+  upsertWebsiteIntegrationInDb,
 } from '../src/db/ledger.ts';
+import {
+  expenseImportBatchSchema,
+  fraudThresholdSchema,
+  phoneCheckSchema,
+  websiteIntegrationSchema,
+} from '../src/lib/validators/schemas.ts';
 
 function getTodayDhakaDate(): string {
   const now = new Date();
@@ -679,6 +693,8 @@ export function createApiRouter(): express.Router {
           photographerName: z.string().trim().max(120).default(''),
           studioName: z.string().trim().max(120).default(''),
           vendorOrCourier: z.string().trim().max(160).default(''),
+          sourceProductId: z.string().trim().max(128).optional(),
+          sourceStockLogId: z.string().trim().max(128).optional(),
         }),
         receipts: z.array(stagedAssetSchema).max(10).default([]),
         removedReceiptIds: z.array(z.string().max(128)).max(20).default([]),
@@ -756,6 +772,8 @@ export function createApiRouter(): express.Router {
           photographerName: values.photographerName.trim().slice(0, 120),
           studioName: values.studioName.trim().slice(0, 120),
           vendorOrCourier: values.vendorOrCourier.trim().slice(0, 160),
+          sourceProductId: (values.sourceProductId ?? existing?.sourceProductId ?? '').slice(0, 128),
+          sourceStockLogId: (values.sourceStockLogId ?? existing?.sourceStockLogId ?? '').slice(0, 128),
           receiptThumb: thumb.slice(0, 80000),
           receiptCount: Math.min(10, receipts.length),
           createdAt: existing?.createdAt || now,
@@ -780,6 +798,86 @@ export function createApiRouter(): express.Router {
       });
 
       res.json({ expenseId, expenses: nextExpenses, activityLogs: logs });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/expenses/import', requireAuth, async (req, res, next) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const parsed = expenseImportBatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid expense CSV batch.' });
+        return;
+      }
+
+      const now = new Date();
+      const resolvedBusinessId = (parsed.data.businessId || '').slice(0, 128);
+      let totalImportedAmount = 0;
+
+      const rowsToInsert = parsed.data.rows.map((row) => {
+        const amountRounded = clampMoney(row.amount);
+        totalImportedAmount = Math.round((totalImportedAmount + amountRounded) * 100) / 100;
+        const payment = resolveExpensePaymentServer({
+          amount: amountRounded,
+          paidAmount: row.paidAmount,
+          dueAmount: row.dueAmount,
+          paymentStatus: row.paymentStatus,
+        });
+        return {
+          id: generateServerId('exp'),
+          userId: authed.uid,
+          userEmail: authed.email.slice(0, 254),
+          businessId: row.mode === 'business' ? resolvedBusinessId : '',
+          mode: row.mode,
+          title: row.title.trim().slice(0, 200),
+          description: row.description.trim().slice(0, 4000),
+          category: row.category.trim().slice(0, 64),
+          amount: amountRounded,
+          paidAmount: payment.paidAmount,
+          dueAmount: payment.dueAmount,
+          paymentStatus: payment.paymentStatus,
+          quantity: Math.max(0, Math.min(9999999, Math.round((row.quantity || 0) * 100) / 100)),
+          unitPrice: clampMoney(row.unitPrice),
+          currency: row.currency,
+          date: row.date,
+          paymentMethod: row.paymentMethod,
+          adAccountId: row.adAccountId.trim().slice(0, 120),
+          campaignName: row.campaignName.trim().slice(0, 160),
+          partnerOrAgency: row.partnerOrAgency.trim().slice(0, 160),
+          modelName: row.modelName.trim().slice(0, 120),
+          photographerName: row.photographerName.trim().slice(0, 120),
+          studioName: row.studioName.trim().slice(0, 120),
+          vendorOrCourier: row.vendorOrCourier.trim().slice(0, 160),
+          sourceProductId: '',
+          sourceStockLogId: '',
+          receiptThumb: '',
+          receiptCount: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+      });
+
+      const nextExpenses = await insertExpenseBatchInDb(authed.uid, rowsToInsert);
+      const logs = await appendActivityLogInDb({
+        userId: authed.uid,
+        actorEmail: authed.email,
+        mode: 'business',
+        businessId: resolvedBusinessId,
+        action: 'expense_created',
+        summary: `Imported ${rowsToInsert.length} expense(s) via CSV`,
+        entityType: 'expense',
+        entityId: '',
+        amount: totalImportedAmount,
+        currency: 'BDT',
+      });
+
+      res.json({
+        importedCount: rowsToInsert.length,
+        expenses: nextExpenses,
+        activityLogs: logs,
+      });
     } catch (err) {
       next(err);
     }
@@ -928,6 +1026,9 @@ export function createApiRouter(): express.Router {
               dimensions: z.string().trim().max(120).optional(),
             })
             .default({}),
+          logInitialExpense: z.boolean().optional().default(true),
+          initialExpensePaymentStatus: z.enum(['paid', 'partial', 'due']).optional().default('paid'),
+          initialExpensePaidAmount: z.coerce.number().min(0).max(999999999).optional(),
         }),
         photos: z.array(stagedAssetSchema).max(20).default([]),
         removedPhotoIds: z.array(z.string().max(128)).max(30).default([]),
@@ -1038,8 +1139,9 @@ export function createApiRouter(): express.Router {
       });
 
       const prevStock = Number(existing?.stockQty) || 0;
+      let nextExpenses: Awaited<ReturnType<typeof listExpensesInDb>> | undefined = undefined;
       if (!existing && stockQty > 0) {
-        await appendProductStockLogInDb({
+        const stockLogId = await appendProductStockLogInDb({
           userId: authed.uid,
           businessId: resolvedBusinessId,
           productId,
@@ -1053,6 +1155,52 @@ export function createApiRouter(): express.Router {
           date: getTodayDhakaDate(),
           notes: 'Initial stock created',
         });
+
+        const initialInventoryTotal = clampMoney(stockQty * purchaseCost);
+        if (values.logInitialExpense !== false && initialInventoryTotal > 0) {
+          const payment = resolveExpensePaymentServer({
+            amount: initialInventoryTotal,
+            paidAmount: values.initialExpensePaidAmount,
+            paymentStatus: values.initialExpensePaymentStatus,
+          });
+          nextExpenses = await upsertExpenseWithReceiptsInDb({
+            expenseRow: {
+              id: generateServerId('exp'),
+              userId: authed.uid,
+              userEmail: authed.email.slice(0, 254),
+              businessId: resolvedBusinessId,
+              mode: 'business',
+              title: `Stock Purchase: ${cleanName} (${cleanSku})`.slice(0, 200),
+              description: `Auto-added from initial inventory (${stockQty} pcs × ${purchaseCost} ${values.currency}). Edit Paid/Due anytime.`,
+              category: 'raw_materials',
+              amount: initialInventoryTotal,
+              paidAmount: payment.paidAmount,
+              dueAmount: payment.dueAmount,
+              paymentStatus: payment.paymentStatus,
+              quantity: stockQty,
+              unitPrice: purchaseCost,
+              currency: values.currency,
+              date: getTodayDhakaDate(),
+              paymentMethod: 'Cash',
+              adAccountId: '',
+              campaignName: '',
+              partnerOrAgency: '',
+              modelName: '',
+              photographerName: '',
+              studioName: '',
+              vendorOrCourier: '',
+              sourceProductId: productId,
+              sourceStockLogId: stockLogId || '',
+              receiptThumb: '',
+              receiptCount: 0,
+              createdAt: now,
+              updatedAt: now,
+            },
+            isUpdate: false,
+            newReceipts: [],
+            removedReceiptIds: [],
+          });
+        }
       } else if (existing && stockQty !== prevStock) {
         await appendProductStockLogInDb({
           userId: authed.uid,
@@ -1090,6 +1238,7 @@ export function createApiRouter(): express.Router {
         productId,
         products: nextProducts,
         productStockLogs: nextStockLogs,
+        ...(nextExpenses ? { expenses: nextExpenses } : {}),
         activityLogs: logs,
       });
     } catch (err) {
@@ -1109,6 +1258,9 @@ export function createApiRouter(): express.Router {
           unitCost: z.coerce.number().min(0).max(999999999).optional(),
           date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
           notes: z.string().trim().max(400).default(''),
+          logExpense: z.boolean().optional().default(true),
+          expensePaymentStatus: z.enum(['paid', 'partial', 'due']).optional().default('paid'),
+          expensePaidAmount: z.coerce.number().min(0).max(999999999).optional(),
         })
         .safeParse(req.body);
 
@@ -1126,6 +1278,56 @@ export function createApiRouter(): express.Router {
       const variantTag = [parsed.data.variantColor, parsed.data.variantSize]
         .filter(Boolean)
         .join(' / ');
+      const effectiveUnitCost = Number(result.product.purchaseCost) || 0;
+      const restockCostTotal = clampMoney(effectiveUnitCost * parsed.data.quantityAdded);
+      let nextExpenses: Awaited<ReturnType<typeof listExpensesInDb>> | undefined = undefined;
+
+      if (parsed.data.logExpense !== false && restockCostTotal > 0) {
+        const now = new Date();
+        const payment = resolveExpensePaymentServer({
+          amount: restockCostTotal,
+          paidAmount: parsed.data.expensePaidAmount,
+          paymentStatus: parsed.data.expensePaymentStatus,
+        });
+        nextExpenses = await upsertExpenseWithReceiptsInDb({
+          expenseRow: {
+            id: generateServerId('exp'),
+            userId: authed.uid,
+            userEmail: authed.email.slice(0, 254),
+            businessId: result.product.businessId || '',
+            mode: 'business',
+            title: `Restock: ${result.product.name}${variantTag ? ` (${variantTag})` : ''}`.slice(0, 200),
+            description: `Auto-added from inventory restock (+${parsed.data.quantityAdded} pcs × ${effectiveUnitCost} ${result.product.currency})${parsed.data.notes ? ` · ${parsed.data.notes}` : ''}`.slice(0, 4000),
+            category: 'raw_materials',
+            amount: restockCostTotal,
+            paidAmount: payment.paidAmount,
+            dueAmount: payment.dueAmount,
+            paymentStatus: payment.paymentStatus,
+            quantity: parsed.data.quantityAdded,
+            unitPrice: effectiveUnitCost,
+            currency: (result.product.currency as 'BDT' | 'USD') || 'BDT',
+            date: parsed.data.date,
+            paymentMethod: 'Cash',
+            adAccountId: '',
+            campaignName: '',
+            partnerOrAgency: '',
+            modelName: '',
+            photographerName: '',
+            studioName: '',
+            vendorOrCourier: '',
+            sourceProductId: productId,
+            sourceStockLogId: result.stockLogId || '',
+            receiptThumb: '',
+            receiptCount: 0,
+            createdAt: now,
+            updatedAt: now,
+          },
+          isUpdate: false,
+          newReceipts: [],
+          removedReceiptIds: [],
+        });
+      }
+
       const logs = await appendActivityLogInDb({
         userId: authed.uid,
         actorEmail: authed.email,
@@ -1137,14 +1339,14 @@ export function createApiRouter(): express.Router {
         }`,
         entityType: 'product',
         entityId: productId,
-        amount:
-          (Number(result.product.purchaseCost) || 0) * parsed.data.quantityAdded,
+        amount: restockCostTotal,
         currency: (result.product.currency as 'BDT' | 'USD') || 'BDT',
       });
 
       res.json({
         products: result.products,
         productStockLogs: result.productStockLogs,
+        ...(nextExpenses ? { expenses: nextExpenses } : {}),
         activityLogs: logs,
       });
     } catch (err) {
@@ -1288,6 +1490,10 @@ export function createApiRouter(): express.Router {
           dueAmount: z.coerce.number().min(0).max(999999999).default(0),
           orderDetails: z.string().trim().max(500).default(''),
           orderStatus: z.enum(CUSTOMER_ORDER_STATUS_ENUM).default('pending'),
+          returnReason: z.string().trim().max(500).default(''),
+          source: z.enum(['manual', 'csv', 'website']).default('manual'),
+          approvalStatus: z.enum(['approved', 'pending_approval', 'rejected']).default('approved'),
+          externalOrderId: z.string().trim().max(120).default(''),
           notes: z.string().trim().max(1000).default(''),
         }),
       });
@@ -1505,18 +1711,25 @@ export function createApiRouter(): express.Router {
       const cleanName = values.name.trim().slice(0, 140);
       const cleanPhone = values.phone.trim().slice(0, 20);
 
-      // Reconcile linked inventory products (auto-deduct / edit diff / restore on return)
+      const resolvedApprovalStatus =
+        values.approvalStatus || existing?.approvalStatus || 'approved';
+      const resolvedSource = values.source || existing?.source || 'manual';
+      const resolvedExternalOrderId = (
+        values.externalOrderId || existing?.externalOrderId || ''
+      ).slice(0, 120);
+
+      // Reconcile linked inventory products (only deduct if approved and not returned)
       const invResult = await reconcileCustomerOrderInventoryInDb({
         uid: authed.uid,
         businessId: resolvedBusinessId,
         customerId,
         customerName: cleanName,
-        orderStatus: canonicalStatus,
+        orderStatus: resolvedApprovalStatus === 'approved' ? canonicalStatus : 'rejected',
         orderDate: resolvedOrderDate,
         oldDeducted: Array.isArray(existing?.stockDeductedItems)
           ? existing.stockDeductedItems
           : [],
-        orderItems: sanitizedItems,
+        orderItems: resolvedApprovalStatus === 'approved' ? sanitizedItems : [],
       });
 
       const nextCustomers = await upsertCustomerInDb(
@@ -1551,6 +1764,10 @@ export function createApiRouter(): express.Router {
           stockDeductedItems: invResult.nextDeductedItems,
           orderDetails: values.orderDetails.trim().slice(0, 500),
           orderStatus: canonicalStatus,
+          returnReason: (values.returnReason || '').trim().slice(0, 500),
+          source: resolvedSource,
+          approvalStatus: resolvedApprovalStatus,
+          externalOrderId: resolvedExternalOrderId,
           notes: values.notes.trim().slice(0, 1000),
           totalOrders: nextOrders,
           totalSpent: nextSpent,
@@ -1607,6 +1824,11 @@ export function createApiRouter(): express.Router {
           .trim()
           .refine((v) => !v || /^\d{4}-\d{2}-\d{2}$/.test(v))
           .default(''),
+        bookedDate: z
+          .string()
+          .trim()
+          .refine((v) => !v || /^\d{4}-\d{2}-\d{2}$/.test(v))
+          .default(''),
         name: z.string().trim().min(1).max(140),
         phone: z
           .string()
@@ -1630,11 +1852,26 @@ export function createApiRouter(): express.Router {
         productSize: z.string().trim().max(40).default(''),
         quantity: z.coerce.number().min(1).max(99999).default(1),
         unitPrice: z.coerce.number().min(0).max(999999999).default(0),
+        items: z
+          .array(
+            z.object({
+              id: z.string().trim().max(64).optional(),
+              productId: z.string().trim().max(128).optional().default(''),
+              productName: z.string().trim().max(160).default(''),
+              productColor: z.string().trim().max(60).optional().default(''),
+              productSize: z.string().trim().max(40).default(''),
+              quantity: z.coerce.number().min(0).max(99999).default(1),
+              unitPrice: z.coerce.number().min(0).max(999999999).default(0),
+            })
+          )
+          .max(30)
+          .optional(),
         deliveryCharge: z.coerce.number().min(0).max(999999999).default(0),
         amountToCollect: z.coerce.number().min(0).max(999999999).default(0),
         paidAmount: z.coerce.number().min(0).max(999999999).optional(),
         dueAmount: z.coerce.number().min(0).max(999999999).optional(),
         orderStatus: z.enum(CUSTOMER_ORDER_STATUS_ENUM).default('pending'),
+        returnReason: z.string().trim().max(500).default(''),
         orderDetails: z.string().trim().max(500).default(''),
         notes: z.string().trim().max(1000).default(''),
       });
@@ -1675,11 +1912,39 @@ export function createApiRouter(): express.Router {
         const resolvedOrderDate = (row.orderDate || '').trim().slice(0, 10) || todayDhaka;
         const deliveryCharge = clampMoney(row.deliveryCharge);
         const explicitCollect = clampMoney(row.amountToCollect);
-        const qty = Math.max(1, Math.min(99999, Math.round(Number(row.quantity) || 1)));
+
+        const explicitItems = Array.isArray(row.items) && row.items.length > 0
+          ? row.items.map((it, idx) => ({
+              id: (it.id || `item_${idx + 1}`).slice(0, 64),
+              productId: (it.productId || '').trim().slice(0, 128),
+              productName: it.productName.trim().slice(0, 160),
+              productColor: (it.productColor || '').trim().slice(0, 60),
+              productSize: it.productSize.trim().slice(0, 40),
+              quantity: Math.max(1, Math.min(99999, Math.round(Number(it.quantity) || 1))),
+              unitPrice: clampMoney(it.unitPrice),
+            }))
+          : null;
+
+        let qty = Math.max(1, Math.min(99999, Math.round(Number(row.quantity) || 1)));
         let unitPrice = clampMoney(row.unitPrice);
         let productSubtotal = Math.round(qty * unitPrice * 100) / 100;
+        let cleanProductName = row.productName.trim().slice(0, 160);
+        const cleanColor = row.productColor.trim().slice(0, 60);
+        let cleanSize = row.productSize.trim().slice(0, 40);
 
-        if (productSubtotal === 0 && explicitCollect > 0) {
+        if (explicitItems) {
+          qty = explicitItems.reduce((s, it) => s + it.quantity, 0);
+          productSubtotal = Math.round(
+            explicitItems.reduce((s, it) => s + it.quantity * it.unitPrice, 0) * 100
+          ) / 100;
+          unitPrice = qty > 0 ? Math.round((productSubtotal / qty) * 100) / 100 : 0;
+          if (!cleanProductName) {
+            cleanProductName = explicitItems.map((i) => i.productName).filter(Boolean).join(', ').slice(0, 160);
+          }
+          if (!cleanSize) {
+            cleanSize = explicitItems.map((i) => i.productSize).filter(Boolean).join(', ').slice(0, 40);
+          }
+        } else if (productSubtotal === 0 && explicitCollect > 0) {
           productSubtotal = Math.max(
             0,
             Math.round((explicitCollect - deliveryCharge) * 100) / 100
@@ -1697,23 +1962,21 @@ export function createApiRouter(): express.Router {
         const netRevenue = isReturned ? 0 : productSubtotal;
         totalImportedRevenue = Math.round((totalImportedRevenue + netRevenue) * 100) / 100;
 
-        const cleanProductName = row.productName.trim().slice(0, 160);
-        const cleanColor = row.productColor.trim().slice(0, 60);
-        const cleanSize = row.productSize.trim().slice(0, 40);
-        const items =
-          cleanProductName || cleanColor || cleanSize || unitPrice > 0
-            ? [
-                {
-                  id: 'item_1',
-                  productId: '',
-                  productName: cleanProductName,
-                  productColor: cleanColor,
-                  productSize: cleanSize,
-                  quantity: qty,
-                  unitPrice,
-                },
-              ]
-            : [];
+        const items = explicitItems
+          ? explicitItems
+          : cleanProductName || cleanColor || cleanSize || unitPrice > 0
+          ? [
+              {
+                id: 'item_1',
+                productId: '',
+                productName: cleanProductName,
+                productColor: cleanColor,
+                productSize: cleanSize,
+                quantity: qty,
+                unitPrice,
+              },
+            ]
+          : [];
 
         const hasOrderInfo = Boolean(
           items.length > 0 || deliveryCharge > 0 || resolvedAmountToCollect > 0
@@ -1732,6 +1995,9 @@ export function createApiRouter(): express.Router {
           dueAmount = resolvedAmountToCollect;
         }
 
+        const resolvedBookedDate =
+          row.bookedDate.trim().slice(0, 10) || (canonicalStatus === 'booked' ? resolvedOrderDate : '');
+
         nextCustomers = await upsertCustomerInDb(
           {
             id: customerId,
@@ -1739,7 +2005,7 @@ export function createApiRouter(): express.Router {
             businessId: resolvedBusinessId,
             serialNumber,
             orderDate: resolvedOrderDate,
-            bookedDate: canonicalStatus === 'booked' ? resolvedOrderDate : '',
+            bookedDate: resolvedBookedDate,
             name: row.name.trim().slice(0, 140),
             phone: row.phone.trim().slice(0, 20),
             numberOption: row.numberOption,
@@ -1764,6 +2030,10 @@ export function createApiRouter(): express.Router {
             stockDeductedItems: [],
             orderDetails: row.orderDetails.trim().slice(0, 500),
             orderStatus: canonicalStatus,
+            returnReason: row.returnReason.trim().slice(0, 500),
+            source: 'csv',
+            approvalStatus: 'approved',
+            externalOrderId: '',
             notes: row.notes.trim().slice(0, 1000),
             totalOrders: hasOrderInfo ? 1 : 0,
             totalSpent: hasOrderInfo ? netRevenue : 0,
@@ -1843,6 +2113,7 @@ export function createApiRouter(): express.Router {
         .object({
           orderStatus: z.enum(CUSTOMER_ORDER_STATUS_ENUM),
           bookedDate: z.string().max(20).optional(),
+          returnReason: z.string().trim().max(500).optional(),
         })
         .safeParse(req.body);
       if (!parsed.success) {
@@ -1858,7 +2129,7 @@ export function createApiRouter(): express.Router {
 
       const canonicalStatus = normalizeOrderStatusServer(parsed.data.orderStatus);
       const oldStatus = normalizeOrderStatusServer(target.orderStatus);
-      const { bookedDate } = parsed.data;
+      const { bookedDate, returnReason } = parsed.data;
       const currentPayment = resolveCustomerPaymentServer(target as unknown as Record<string, unknown>);
       const targetTotals = getCustomerOrderTotalsServer(target as unknown as Record<string, unknown>);
       const wasFullPaid =
@@ -1909,11 +2180,17 @@ export function createApiRouter(): express.Router {
         orderItems: targetTotals.items,
       });
 
+      const resolvedReturnReason =
+        returnReason !== undefined
+          ? returnReason.slice(0, 500)
+          : target.returnReason || '';
+
       const nextCustomers = await updateCustomerFieldsInDb(authed.uid, customerId, {
         orderStatus: canonicalStatus,
         paidAmount: clampMoney(nextPaid),
         dueAmount: clampMoney(nextDue),
         bookedDate: resolvedBookedDate,
+        returnReason: resolvedReturnReason,
         totalSpent: nextTotalSpent,
         stockDeductedItems: invResult.nextDeductedItems,
       });
@@ -1929,6 +2206,69 @@ export function createApiRouter(): express.Router {
         entityType: 'customer',
         entityId: customerId,
         amount: 0,
+        currency: 'BDT',
+      });
+
+      res.json({
+        customers: nextCustomers,
+        products: invResult.products,
+        productStockLogs: invResult.productStockLogs,
+        activityLogs: logs,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch('/customers/:id/approval', requireAuth, async (req, res, next) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const customerId = assertSafeId(req.params.id, 'customer ID');
+      const parsed = z
+        .object({ approvalStatus: z.enum(['approved', 'rejected']) })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid approval status.' });
+        return;
+      }
+
+      const target = await getCustomerByIdInDb(authed.uid, customerId);
+      if (!target) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+
+      const isApproved = parsed.data.approvalStatus === 'approved';
+      const targetTotals = getCustomerOrderTotalsServer(target as unknown as Record<string, unknown>);
+      const nextStatus = isApproved ? normalizeOrderStatusServer(target.orderStatus) : 'unpaid_return';
+
+      const invResult = await reconcileCustomerOrderInventoryInDb({
+        uid: authed.uid,
+        businessId: target.businessId || '',
+        customerId,
+        customerName: target.name,
+        orderStatus: isApproved ? nextStatus : 'rejected',
+        orderDate: target.orderDate || getTodayDhakaDate(),
+        oldDeducted: Array.isArray(target.stockDeductedItems) ? target.stockDeductedItems : [],
+        orderItems: isApproved ? targetTotals.items : [],
+      });
+
+      const nextCustomers = await updateCustomerFieldsInDb(authed.uid, customerId, {
+        approvalStatus: parsed.data.approvalStatus,
+        orderStatus: nextStatus,
+        stockDeductedItems: invResult.nextDeductedItems,
+      });
+
+      const logs = await appendActivityLogInDb({
+        userId: authed.uid,
+        actorEmail: authed.email,
+        mode: 'business',
+        businessId: target.businessId || '',
+        action: 'website_order_approved',
+        summary: `${isApproved ? 'Approved' : 'Rejected'} website order: ${target.name} (${target.phone})`,
+        entityType: 'website',
+        entityId: customerId,
+        amount: isApproved ? targetTotals.productSubtotal : 0,
         currency: 'BDT',
       });
 
@@ -2238,6 +2578,7 @@ export function createApiRouter(): express.Router {
     phone: z.string().trim().max(40).default(''),
     sharePercent: z.coerce.number().min(0).max(100).default(0),
     investedAmount: z.coerce.number().min(0).max(999999999).default(0),
+    paidAmount: z.coerce.number().min(0).max(999999999).optional(),
     dueAmount: z.coerce.number().min(0).max(999999999).default(0),
     currency: z.enum(['BDT', 'USD']).default('BDT'),
     notes: z.string().trim().max(1000).default(''),
@@ -2261,6 +2602,7 @@ export function createApiRouter(): express.Router {
       const now = new Date();
       const { existingId, businessId, entries } = parsed.data;
       const savedIds: string[] = [];
+      const touchedBusinesses = new Set<string>();
 
       for (const values of entries) {
         const partnerId =
@@ -2272,10 +2614,20 @@ export function createApiRouter(): express.Router {
         const resolvedBusinessId = (
           businessId !== undefined ? businessId : existing?.businessId || ''
         ).slice(0, 128);
+        touchedBusinesses.add(resolvedBusinessId);
 
         const cleanName = values.name.trim().slice(0, 140);
         const investedAmount = clampMoney(values.investedAmount);
-        const dueAmount = clampMoney(values.dueAmount);
+        let paidAmount: number;
+        let dueAmount: number;
+
+        if (values.paidAmount !== undefined && !Number.isNaN(Number(values.paidAmount))) {
+          paidAmount = Math.min(investedAmount, clampMoney(values.paidAmount));
+          dueAmount = Math.max(0, Math.round((investedAmount - paidAmount) * 100) / 100);
+        } else {
+          dueAmount = Math.min(investedAmount, clampMoney(values.dueAmount));
+          paidAmount = Math.max(0, Math.round((investedAmount - dueAmount) * 100) / 100);
+        }
 
         await upsertPartnerInDb(
           {
@@ -2289,6 +2641,7 @@ export function createApiRouter(): express.Router {
               Math.min(100, Math.round((Number(values.sharePercent) || 0) * 100) / 100)
             ),
             investedAmount,
+            paidAmount,
             dueAmount,
             currency: values.currency,
             notes: values.notes.trim().slice(0, 1000),
@@ -2304,12 +2657,16 @@ export function createApiRouter(): express.Router {
           mode: 'business',
           businessId: resolvedBusinessId,
           action: existing ? 'partner_updated' : 'partner_created',
-          summary: `${existing ? 'Updated' : 'Added'} partner ${cleanName} (Invest: ${investedAmount}, Due: ${dueAmount})`,
+          summary: `${existing ? 'Updated' : 'Added'} partner ${cleanName} (Paid: ${paidAmount}, Due: ${dueAmount})`,
           entityType: 'partner',
           entityId: partnerId,
-          amount: investedAmount,
+          amount: paidAmount,
           currency: values.currency,
         });
+      }
+
+      for (const biz of touchedBusinesses) {
+        await recomputePartnerSharesInDb(authed.uid, biz);
       }
 
       const [nextPartners, snap] = await Promise.all([
@@ -2322,6 +2679,58 @@ export function createApiRouter(): express.Router {
         businessPartners: nextPartners,
         activityLogs: snap.activityLogs,
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch('/partners/:id/payment', requireAuth, async (req, res, next) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const partnerId = assertSafeId(req.params.id, 'partner ID');
+      const parsed = z
+        .object({ nextPaidAmount: z.coerce.number().min(0).max(999999999) })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid payment amount.' });
+        return;
+      }
+
+      const target = await getPartnerByIdInDb(authed.uid, partnerId);
+      if (!target) {
+        res.status(404).json({ error: 'Partner not found.' });
+        return;
+      }
+
+      const invested = clampMoney(target.investedAmount);
+      const paid = Math.min(invested, clampMoney(parsed.data.nextPaidAmount));
+      const due = Math.max(0, Math.round((invested - paid) * 100) / 100);
+
+      await upsertPartnerInDb(
+        {
+          ...target,
+          paidAmount: paid,
+          dueAmount: due,
+          updatedAt: new Date(),
+        },
+        true
+      );
+      const nextPartners = await recomputePartnerSharesInDb(authed.uid, target.businessId || '');
+
+      const logs = await appendActivityLogInDb({
+        userId: authed.uid,
+        actorEmail: authed.email,
+        mode: 'business',
+        businessId: target.businessId || '',
+        action: 'partner_updated',
+        summary: `Partner "${target.name}" payment updated (Paid ${paid}, Due ${due})`,
+        entityType: 'partner',
+        entityId: partnerId,
+        amount: paid,
+        currency: (target.currency as 'BDT' | 'USD') || 'BDT',
+      });
+
+      res.json({ businessPartners: nextPartners, activityLogs: logs });
     } catch (err) {
       next(err);
     }
@@ -2658,6 +3067,374 @@ export function createApiRouter(): express.Router {
     }
   });
 
+  router.patch('/settings/fraud-threshold', requireAuth, async (req, res, next) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const parsed = fraudThresholdSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a percentage from 1 to 100.' });
+        return;
+      }
+      const settings = await updateFraudThresholdInDb(authed.uid, parsed.data.fraudThresholdPercent);
+      res.json({ settings });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/courier/check-phone', requireAuth, async (req, res, next) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const parsed = phoneCheckSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Valid phone number required.' });
+        return;
+      }
+
+      const normalizeDigits11 = (raw: string): string => {
+        const d = raw.replace(/\D/g, '');
+        if (d.startsWith('8801') && d.length === 13) return d.slice(2);
+        if (d.startsWith('1') && d.length === 10) return `0${d}`;
+        return d.slice(-11);
+      };
+
+      const target11 = normalizeDigits11(parsed.data.phone);
+      const [allCustomers, allParcels] = await Promise.all([
+        listCustomersInDb(authed.uid),
+        listPathaoParcelsInDb(authed.uid),
+      ]);
+
+      const matchingOrders = allCustomers.filter(
+        (c) => normalizeDigits11(c.phone || '') === target11
+      );
+      let deliveredCount = 0;
+      let returnedCount = 0;
+      let fraudCount = 0;
+      let inProgressCount = 0;
+
+      for (const order of matchingOrders) {
+        const st = normalizeOrderStatusServer(order.orderStatus);
+        if (st === 'paid_delivered') deliveredCount++;
+        else if (st === 'paid_return' || st === 'unpaid_return') returnedCount++;
+        else if (st === 'no_call') fraudCount++;
+        else inProgressCount++;
+      }
+
+      // Also examine dispatched courier parcels not yet reflected if distinct
+      const matchingParcels = allParcels.filter(
+        (p) => normalizeDigits11(p.recipientPhone || '') === target11
+      );
+      if (matchingOrders.length === 0 && matchingParcels.length > 0) {
+        for (const p of matchingParcels) {
+          const ps = String(p.orderStatus || '').toLowerCase();
+          if (ps.includes('deliver')) deliveredCount++;
+          else if (ps.includes('return') || ps.includes('cancel') || ps.includes('hold')) returnedCount++;
+          else inProgressCount++;
+        }
+      }
+
+      const totalOrders = Math.max(matchingOrders.length, matchingParcels.length);
+      const terminalCount = deliveredCount + returnedCount + fraudCount;
+      let successRate = terminalCount > 0 ? Math.round((deliveredCount / terminalCount) * 100) : 100;
+      let hasHistory = terminalCount > 0 || totalOrders > 0;
+      let source: 'internal' | 'hybrid' = 'internal';
+      let externalSummary: string | undefined;
+
+      // Optional SSRF-allowlisted external courier fraud API integration if configured on server
+      const extUrlRaw = (process.env.BD_COURIER_API_URL || '').trim();
+      const extKey = (process.env.BD_COURIER_API_KEY || '').trim();
+      if (extUrlRaw && extKey && /^01[3-9]\d{8}$/.test(target11)) {
+        try {
+          const parsedUrl = new URL(extUrlRaw);
+          const host = parsedUrl.hostname.toLowerCase();
+          const isPrivateHost =
+            host === 'localhost' ||
+            host === '127.0.0.1' ||
+            host.startsWith('10.') ||
+            host.startsWith('192.168.') ||
+            host.startsWith('169.254.');
+          if (parsedUrl.protocol === 'https:' && !isPrivateHost) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 4000);
+            try {
+              const extRes = await fetch(parsedUrl.toString(), {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${extKey}`,
+                },
+                body: JSON.stringify({ phone: target11 }),
+                signal: ctrl.signal,
+              });
+              if (extRes.ok) {
+                const extData = (await extRes.json().catch(() => null)) as Record<string, unknown> | null;
+                if (extData) {
+                  const extSuccess = Number(extData.success_ratio ?? extData.successRate);
+                  if (!Number.isNaN(extSuccess) && extSuccess >= 0 && extSuccess <= 100) {
+                    source = 'hybrid';
+                    hasHistory = true;
+                    successRate =
+                      terminalCount > 0
+                        ? Math.round((successRate + extSuccess) / 2)
+                        : Math.round(extSuccess);
+                    externalSummary = `External courier score: ${Math.round(extSuccess)}%`;
+                  }
+                }
+              }
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+        } catch {
+          // Non-fatal fallback to internal history
+        }
+      }
+
+      res.json({
+        phone: target11 ? `+88${target11}` : parsed.data.phone,
+        totalOrders,
+        deliveredCount,
+        returnedCount,
+        fraudCount,
+        inProgressCount,
+        successRate,
+        hasHistory,
+        source,
+        ...(externalSummary ? { externalSummary } : {}),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // Website Integrations (Storefront Order Sync)
+  // =========================================================================
+
+  router.post('/website-integrations/save', requireAuth, async (req, res, next) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const parsed = z
+        .object({
+          existingId: z.string().max(128).optional(),
+          values: websiteIntegrationSchema,
+        })
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid website integration settings.' });
+        return;
+      }
+
+      const { existingId, values } = parsed.data;
+      const integrationId = existingId ? assertSafeId(existingId, 'integration ID') : generateServerId('web');
+      const existing = existingId ? await getWebsiteIntegrationOwnedInDb(authed.uid, integrationId) : null;
+      const now = new Date();
+
+      let webhookSecretOnce: string | undefined;
+      let webhookTokenHash = existing?.webhookTokenHash || '';
+      let webhookTokenPreview = existing?.webhookTokenPreview || '';
+
+      if (!existing) {
+        webhookSecretOnce = `whsec_${crypto.randomBytes(24).toString('hex')}`;
+        webhookTokenHash = crypto.createHash('sha256').update(webhookSecretOnce).digest('hex');
+        webhookTokenPreview = `whsec_••••${webhookSecretOnce.slice(-6)}`;
+      }
+
+      const websiteIntegrations = await upsertWebsiteIntegrationInDb(
+        {
+          id: integrationId,
+          userId: authed.uid,
+          businessId: values.businessId.slice(0, 128),
+          name: values.name.trim().slice(0, 120),
+          platform: values.platform,
+          websiteUrl: values.websiteUrl.trim().slice(0, 240),
+          webhookTokenHash,
+          webhookTokenPreview,
+          autoApprove: values.autoApprove,
+          isActive: values.isActive,
+          orderCount: existing?.orderCount ?? 0,
+          lastOrderAt: existing?.lastOrderAt ?? '',
+          createdAt: existing?.createdAt || now,
+          updatedAt: now,
+        },
+        Boolean(existing)
+      );
+
+      const integration =
+        websiteIntegrations.find((w) => w.id === integrationId) || websiteIntegrations[0];
+
+      res.json({
+        integrationId,
+        integration,
+        ...(webhookSecretOnce ? { webhookSecretOnce } : {}),
+        websiteIntegrations,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/website-integrations/:id/rotate-secret', requireAuth, async (req, res, next) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const integrationId = assertSafeId(req.params.id, 'integration ID');
+      const existing = await getWebsiteIntegrationOwnedInDb(authed.uid, integrationId);
+      if (!existing) {
+        res.status(404).json({ error: 'Website integration not found.' });
+        return;
+      }
+
+      const webhookSecretOnce = `whsec_${crypto.randomBytes(24).toString('hex')}`;
+      const webhookTokenHash = crypto.createHash('sha256').update(webhookSecretOnce).digest('hex');
+      const webhookTokenPreview = `whsec_••••${webhookSecretOnce.slice(-6)}`;
+
+      const websiteIntegrations = await upsertWebsiteIntegrationInDb(
+        {
+          ...existing,
+          webhookTokenHash,
+          webhookTokenPreview,
+          updatedAt: new Date(),
+        },
+        true
+      );
+
+      res.json({
+        integrationId,
+        webhookSecretOnce,
+        websiteIntegrations,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/website-integrations/:id/simulate-order', requireAuth, async (req, res, next) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const integrationId = assertSafeId(req.params.id, 'integration ID');
+      const integration = await getWebsiteIntegrationOwnedInDb(authed.uid, integrationId);
+      if (!integration) {
+        res.status(404).json({ error: 'Website integration not found.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        customerName?: string;
+        phone?: string;
+        productName?: string;
+        quantity?: number;
+        unitPrice?: number;
+        deliveryCharge?: number;
+        address?: string;
+        district?: string;
+      };
+      const customerId = generateServerId('cst');
+      const now = new Date();
+      const todayDhaka = getTodayDhakaDate();
+      const existingCustomers = await listCustomersInDb(authed.uid);
+      const maxSerial = existingCustomers
+        .filter((c) => (c.businessId || '') === (integration.businessId || ''))
+        .reduce((m, c) => Math.max(m, Number(c.serialNumber) || 0), 0);
+
+      const qty = Math.max(1, Math.round(Number(body.quantity) || 1));
+      const unitPrice = clampMoney(body.unitPrice ?? 1250);
+      const deliveryCharge = clampMoney(body.deliveryCharge ?? 70);
+      const subtotal = Math.round(qty * unitPrice * 100) / 100;
+      const amountToCollect = Math.round((subtotal + deliveryCharge) * 100) / 100;
+      const productName = String(body.productName || 'Website Sample Item').trim().slice(0, 160);
+      const customerName = String(body.customerName || 'Web Order Customer').trim().slice(0, 140);
+      const phone = String(body.phone || '+8801711223344').trim();
+
+      const nextCustomers = await upsertCustomerInDb(
+        {
+          id: customerId,
+          userId: authed.uid,
+          businessId: integration.businessId || '',
+          serialNumber: maxSerial + 1,
+          orderDate: todayDhaka,
+          bookedDate: '',
+          name: customerName,
+          phone,
+          numberOption: 'Call / Phone',
+          email: '',
+          address: String(body.address || 'Mirpur 10, Dhaka').slice(0, 240),
+          district: String(body.district || 'Dhaka').slice(0, 80),
+          zone: '',
+          area: '',
+          itemType: 'parcel',
+          storeName: integration.name.slice(0, 120),
+          merchantOrderId: `WEB-${Date.now().toString().slice(-6)}`,
+          itemWeight: 0.5,
+          productName,
+          productSize: '',
+          quantity: qty,
+          unitPrice,
+          items: [
+            {
+              id: 'web_1',
+              productId: '',
+              productName,
+              productColor: '',
+              productSize: '',
+              quantity: qty,
+              unitPrice,
+            },
+          ],
+          deliveryCharge,
+          amountToCollect,
+          paidAmount: 0,
+          dueAmount: amountToCollect,
+          stockDeductedItems: [],
+          orderDetails: `${productName} x${qty}`,
+          orderStatus: 'pending',
+          returnReason: '',
+          source: 'website',
+          approvalStatus: integration.autoApprove ? 'approved' : 'pending_approval',
+          externalOrderId: `WEB-${Date.now().toString().slice(-6)}`,
+          notes: `Synced from ${integration.name}`,
+          totalOrders: 1,
+          totalSpent: subtotal,
+          lastOrderDate: todayDhaka,
+          createdAt: now,
+          updatedAt: now,
+        },
+        false
+      );
+
+      const logs = await appendActivityLogInDb({
+        userId: authed.uid,
+        actorEmail: authed.email,
+        mode: 'business',
+        businessId: integration.businessId || '',
+        action: 'website_order_received',
+        summary: `Website order from ${integration.name}: ${customerName} (${phone})`,
+        entityType: 'website',
+        entityId: customerId,
+        amount: subtotal,
+        currency: 'BDT',
+      });
+
+      res.json({
+        customerId,
+        customers: nextCustomers,
+        activityLogs: logs,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/website-integrations/:id', requireAuth, async (req, res, next) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const integrationId = assertSafeId(req.params.id, 'integration ID');
+      const websiteIntegrations = await deleteWebsiteIntegrationInDb(authed.uid, integrationId);
+      res.json({ websiteIntegrations });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   const templateSchema = z.object({
     businessName: z.string().trim().min(1).max(140),
     businessTagline: z.string().trim().max(160).default(''),
@@ -2669,11 +3446,26 @@ export function createApiRouter(): express.Router {
     logoDataUrl: z.string().max(90000).default(''),
     logoSize: z.enum(['sm', 'md', 'lg']),
     logoPosition: z.enum(['left', 'center']),
-    textStyle: z.enum(['modern_sans', 'classic_serif', 'mono_thermal']),
+    textStyle: z.enum([
+      'modern_sans',
+      'classic_serif',
+      'mono_thermal',
+      'editorial_display',
+      'compact_grotesk',
+      'bangla_clean',
+    ]),
     fontSizeScale: z.enum(['sm', 'md', 'lg']),
     accentColor: z.string().max(16),
     headerBgColor: z.string().max(16),
-    paperStyle: z.enum(['a4_clean', 'pos_thermal', 'dark_luxury']),
+    paperStyle: z.enum([
+      'a4_clean',
+      'a5_half',
+      'pos_thermal',
+      'thermal_58mm',
+      'sticker_4x6',
+      'sticker_3x2',
+      'dark_luxury',
+    ]),
     footerNote: z.string().trim().max(400).default(''),
   });
 
@@ -2769,6 +3561,13 @@ export function createApiRouter(): express.Router {
           grandTotal: z.coerce.number().min(0).max(999999999),
           paidAmount: z.coerce.number().min(0).max(999999999),
           dueAmount: z.coerce.number().min(0).max(999999999),
+          isCourierSticker: z.boolean().optional().default(false),
+          pathaoConsignmentId: z.string().trim().max(100).default(''),
+          pathaoOrderId: z.string().trim().max(100).default(''),
+          recipientZone: z.string().trim().max(80).default(''),
+          recipientArea: z.string().trim().max(80).default(''),
+          itemQuantity: z.coerce.number().int().min(1).max(99999).default(1),
+          itemWeight: z.coerce.number().min(0.1).max(500).default(0.5),
         }),
       });
 
@@ -2864,6 +3663,13 @@ export function createApiRouter(): express.Router {
           paidAmount: clampMoney(values.paidAmount),
           dueAmount: clampMoney(values.dueAmount),
           footerNote: values.footerNote.trim().slice(0, 400),
+          isCourierSticker: Boolean(values.isCourierSticker),
+          pathaoConsignmentId: values.pathaoConsignmentId.trim().slice(0, 100),
+          pathaoOrderId: values.pathaoOrderId.trim().slice(0, 100),
+          recipientZone: values.recipientZone.trim().slice(0, 80),
+          recipientArea: values.recipientArea.trim().slice(0, 80),
+          itemQuantity: Math.max(1, Math.round(values.itemQuantity || 1)),
+          itemWeight: Math.max(0.1, Math.min(500, Math.round((values.itemWeight || 0.5) * 100) / 100)),
           createdAt: existing?.createdAt || now,
           updatedAt: now,
         },

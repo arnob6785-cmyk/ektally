@@ -13,6 +13,7 @@ import {
   SlidersHorizontal,
   Tag,
   Trash2,
+  Upload,
   Wallet,
   X,
 } from 'lucide-react';
@@ -42,6 +43,7 @@ import {
   ExpensePaymentStatus,
 } from '../types';
 import { DashboardShell } from '../components/layout/DashboardShell';
+import { ExpenseCsvImportModal } from '../components/expenses/ExpenseCsvImportModal';
 import { ExpenseModal } from '../components/expenses/ExpenseModal';
 import { LightboxImageItem, LightboxModal } from '../components/ui/LightboxModal';
 import { Button, Card } from '../components/ui';
@@ -91,6 +93,8 @@ export const ExpensesPage: React.FC = () => {
   const quickCatFileRef = useRef<HTMLInputElement>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [csvImportModalOpen, setCsvImportModalOpen] = useState(false);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
   const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingExpenseId, setDeletingExpenseId] = useState<string | null>(null);
@@ -107,8 +111,10 @@ export const ExpensesPage: React.FC = () => {
     setConfirmDeleteCatId(null);
     setEditingExpense(null);
     setModalOpen(false);
+    setCsvImportModalOpen(false);
     setCatError(null);
     setActionError(null);
+    setImportNotice(null);
     setEditingCatId(null);
   }, [mode, activeBusiness?.id]);
 
@@ -452,7 +458,6 @@ export const ExpensesPage: React.FC = () => {
       );
     }
     if (exp.vendorOrCourier) return exp.vendorOrCourier;
-    if (exp.description) return exp.description.slice(0, 60);
     return exp.paymentMethod;
   };
 
@@ -460,7 +465,16 @@ export const ExpensesPage: React.FC = () => {
     <DashboardShell
       businessName={businessName}
       headerAction={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+          <Button
+            variant="secondary"
+            size="sm"
+            className="flex-1 md:flex-none min-h-[40px] md:min-h-0"
+            onClick={() => setCsvImportModalOpen(true)}
+          >
+            <Upload className="w-3.5 h-3.5 text-[#4ade80]" />
+            <span>Import CSV</span>
+          </Button>
           <Button
             variant="secondary"
             size="sm"
@@ -486,6 +500,18 @@ export const ExpensesPage: React.FC = () => {
       }
     >
       <div className="max-w-7xl mx-auto p-4 sm:p-6 lg:p-8 space-y-5 sm:space-y-6">
+        {importNotice && (
+          <div className="rounded-xl border border-[#22c55e]/30 bg-[#22c55e]/10 p-3 flex items-center justify-between gap-3 text-xs text-[#4ade80]">
+            <span>{importNotice}</span>
+            <button
+              type="button"
+              onClick={() => setImportNotice(null)}
+              className="text-zinc-400 hover:text-zinc-100 cursor-pointer shrink-0"
+            >
+              {t.common.close}
+            </button>
+          </div>
+        )}
         {actionError && (
           <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3 flex items-center justify-between gap-3 text-xs text-red-300">
             <span>{actionError}</span>
@@ -595,86 +621,86 @@ export const ExpensesPage: React.FC = () => {
                     key={p.id}
                     type="button"
                     onClick={() => setDatePreset(p.id)}
-                    className={`px-2.5 min-h-[36px] sm:min-h-0 py-1 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
-                      datePreset === p.id
-                        ? 'bg-[#22c55e] text-zinc-950 font-semibold'
-                        : 'text-zinc-400 hover:text-zinc-100'
+                      className={`px-2.5 min-h-[36px] sm:min-h-0 py-1 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
+                        datePreset === p.id
+                          ? 'bg-[#22c55e] text-zinc-950 font-semibold'
+                          : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                {datePreset === 'custom' && (
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full sm:w-auto">
+                    <input
+                      type="date"
+                      value={customStart}
+                      onChange={(e) => setCustomStart(e.target.value)}
+                      className="w-full sm:w-auto px-2.5 py-2 sm:py-1 text-base sm:text-xs font-mono bg-[#09090b] border border-[#27272a] rounded-md text-zinc-100"
+                    />
+                    <span className="text-xs text-zinc-500 text-center sm:text-left">-</span>
+                    <input
+                      type="date"
+                      value={customEnd}
+                      onChange={(e) => setCustomEnd(e.target.value)}
+                      className="w-full sm:w-auto px-2.5 py-2 sm:py-1 text-base sm:text-xs font-mono bg-[#09090b] border border-[#27272a] rounded-md text-zinc-100"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3 pt-3 border-t border-[#27272a]">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 min-w-0">
+                <div className="flex items-center gap-1 p-1 bg-[#09090b] border border-[#27272a] rounded-lg overflow-x-auto no-scrollbar max-w-full">
+                  <button
+                    type="button"
+                    onClick={() => setCategoryFilter('all')}
+                    className={`px-3 min-h-[36px] sm:min-h-0 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
+                      categoryFilter === 'all'
+                        ? 'bg-[#18181b] text-[#4ade80]'
+                        : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
                     }`}
                   >
-                    {p.label}
+                    {mode === 'business' ? t.expenses.allBusiness : t.expenses.allPersonal}
                   </button>
-                ))}
-              </div>
-              {datePreset === 'custom' && (
-                <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full sm:w-auto">
-                  <input
-                    type="date"
-                    value={customStart}
-                    onChange={(e) => setCustomStart(e.target.value)}
-                    className="w-full sm:w-auto px-2.5 py-2 sm:py-1 text-base sm:text-xs font-mono bg-[#09090b] border border-[#27272a] rounded-md text-zinc-100"
-                  />
-                  <span className="text-xs text-zinc-500 text-center sm:text-left">-</span>
-                  <input
-                    type="date"
-                    value={customEnd}
-                    onChange={(e) => setCustomEnd(e.target.value)}
-                    className="w-full sm:w-auto px-2.5 py-2 sm:py-1 text-base sm:text-xs font-mono bg-[#09090b] border border-[#27272a] rounded-md text-zinc-100"
-                  />
+                  {modeCategories.map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setCategoryFilter(cat.key)}
+                      className={`inline-flex items-center gap-1.5 px-3 min-h-[36px] sm:min-h-0 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
+                        categoryFilter === cat.key
+                          ? 'bg-[#18181b] text-[#4ade80]'
+                          : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
+                      }`}
+                    >
+                      {cat.photoUrl && (
+                        <img
+                          src={cat.photoUrl}
+                          alt={cat.label}
+                          referrerPolicy="no-referrer"
+                          className="w-4 h-4 rounded-sm object-cover shrink-0"
+                        />
+                      )}
+                      <span>{cat.label}</span>
+                    </button>
+                  ))}
                 </div>
-              )}
-            </div>
-          </div>
 
-          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3 pt-3 border-t border-[#27272a]">
-            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 min-w-0">
-              <div className="flex items-center gap-1 p-1 bg-[#09090b] border border-[#27272a] rounded-lg overflow-x-auto no-scrollbar max-w-full">
                 <button
                   type="button"
-                  onClick={() => setCategoryFilter('all')}
-                  className={`px-3 min-h-[36px] sm:min-h-0 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
-                    categoryFilter === 'all'
-                      ? 'bg-[#18181b] text-[#4ade80]'
-                      : 'text-zinc-400 hover:text-zinc-100'
+                  onClick={() => {
+                    setManageCatsOpen((o) => !o);
+                    setCatError(null);
+                  }}
+                  className={`w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 min-h-[40px] sm:min-h-0 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    manageCatsOpen
+                      ? 'bg-[#22c55e]/15 text-[#4ade80] border-[#22c55e]/40'
+                      : 'bg-white dark:bg-[#09090b] text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-[#27272a] hover:bg-zinc-100 dark:hover:bg-[#18181b] hover:border-zinc-300 dark:hover:border-zinc-600 hover:text-zinc-900 dark:hover:text-zinc-100'
                   }`}
                 >
-                  {mode === 'business' ? t.expenses.allBusiness : t.expenses.allPersonal}
-                </button>
-                {modeCategories.map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => setCategoryFilter(cat.key)}
-                    className={`inline-flex items-center gap-1.5 px-3 min-h-[36px] sm:min-h-0 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
-                      categoryFilter === cat.key
-                        ? 'bg-[#18181b] text-[#4ade80]'
-                        : 'text-zinc-400 hover:text-zinc-100'
-                    }`}
-                  >
-                    {cat.photoUrl && (
-                      <img
-                        src={cat.photoUrl}
-                        alt={cat.label}
-                        referrerPolicy="no-referrer"
-                        className="w-4 h-4 rounded-sm object-cover shrink-0"
-                      />
-                    )}
-                    <span>{cat.label}</span>
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setManageCatsOpen((o) => !o);
-                  setCatError(null);
-                }}
-                className={`w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 min-h-[40px] sm:min-h-0 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                  manageCatsOpen
-                    ? 'bg-[#22c55e]/15 text-[#4ade80] border-[#22c55e]/40'
-                    : 'bg-[#09090b] text-zinc-300 border-[#27272a] hover:border-zinc-600 hover:text-zinc-100'
-                }`}
-              >
                 <SlidersHorizontal className="w-3.5 h-3.5 text-[#4ade80]" />
                 <span>
                   {manageCatsOpen ? t.expenses.doneManaging : t.expenses.manageCategories}
@@ -1235,9 +1261,16 @@ export const ExpensesPage: React.FC = () => {
                           </button>
                         )}
                         <div className="min-w-0 flex-1">
-                          <p className="text-sm font-medium text-zinc-100 leading-snug">
-                            {exp.title}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="text-sm font-medium text-zinc-100 leading-snug">
+                              {exp.title}
+                            </p>
+                            {exp.sourceProductId && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-sky-500/30 bg-sky-500/10 text-sky-300">
+                                Auto: Inventory
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs text-zinc-400 mt-1 break-words">
                             <span className="text-[#4ade80]">
                               {resolveCategoryLabel(exp.category, categoryLabels)}
@@ -1257,6 +1290,11 @@ export const ExpensesPage: React.FC = () => {
                             <span className="mx-1.5 text-zinc-600">·</span>
                             <span>{renderCategoryContext(exp)}</span>
                           </p>
+                          {exp.description && (
+                            <p className="text-xs text-zinc-300/90 mt-1 whitespace-pre-wrap break-words leading-relaxed">
+                              {exp.description}
+                            </p>
+                          )}
                           {mode === 'business' && payment.dueAmount > 0 && (
                             <p className="text-[11px] font-mono tabular-nums text-zinc-400 mt-1">
                               <span className="text-[#4ade80]">
@@ -1432,7 +1470,7 @@ export const ExpensesPage: React.FC = () => {
                     const isPaying = payingExpenseId === exp.id;
                     const isUpdatingPay = updatingPaymentId === exp.id;
                     return (
-                    <tr key={exp.id} className="hover:bg-zinc-900/60 transition-colors">
+                    <tr key={exp.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-900/60 transition-colors">
                       <td className="py-3 px-4 text-xs font-mono tabular-nums text-zinc-400 whitespace-nowrap">
                         {exp.date}
                       </td>
@@ -1464,10 +1502,17 @@ export const ExpensesPage: React.FC = () => {
                             </button>
                           )}
                           <div className="min-w-0">
-                            <div className="font-medium text-zinc-100 truncate">
-                              {exp.title}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-zinc-100 break-words">
+                                {exp.title}
+                              </span>
+                              {exp.sourceProductId && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-sky-500/30 bg-sky-500/10 text-sky-300 whitespace-nowrap">
+                                  Auto: Inventory
+                                </span>
+                              )}
                             </div>
-                            <div className="text-xs text-zinc-400 mt-0.5 truncate">
+                            <div className="text-xs text-zinc-400 mt-0.5 break-words">
                               <span className="text-[#4ade80]">
                                 {resolveCategoryLabel(exp.category, categoryLabels)}
                               </span>
@@ -1486,6 +1531,11 @@ export const ExpensesPage: React.FC = () => {
                               <span className="mx-1.5 text-zinc-600">·</span>
                               <span>{renderCategoryContext(exp)}</span>
                             </div>
+                            {exp.description && (
+                              <p className="text-xs text-zinc-300/90 mt-1 whitespace-pre-wrap break-words leading-relaxed">
+                                {exp.description}
+                              </p>
+                            )}
                           </div>
                         </div>
                       </td>
@@ -1674,6 +1724,19 @@ export const ExpensesPage: React.FC = () => {
             setModalOpen(false);
             setEditingExpense(null);
           }}
+        />
+      )}
+
+      {user && (
+        <ExpenseCsvImportModal
+          open={csvImportModalOpen}
+          user={user}
+          defaultMode={mode}
+          categories={allCategories}
+          onClose={() => setCsvImportModalOpen(false)}
+          onImported={(count) =>
+            setImportNotice(`Successfully imported ${count} expense${count === 1 ? '' : 's'} from CSV.`)
+          }
         />
       )}
 
