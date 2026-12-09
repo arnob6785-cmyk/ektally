@@ -23,6 +23,7 @@ import {
   PERSONAL_EXPENSE_CATEGORIES,
   parseCsvText,
   resolveCategoryLabel,
+  resolveCustomerPayment,
   resolveExpensePayment,
 } from './utils';
 import type { CustomerImportRowInput, ExpenseImportRowInput } from './validators/schemas';

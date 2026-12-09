@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Navigate } from 'react-router-dom';
-import { Lock, LogIn, LogOut, ShieldCheck, X } from 'lucide-react';
+import { Eye, EyeOff, Lock, LogIn, LogOut, ShieldCheck, UserPlus, X } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { useLanguage } from '../context/LanguageContext';
 import { useTheme } from '../context/ThemeContext';
+import { translateValidationMessage } from '../lib/i18n';
+import { loginSchema, registerSchema } from '../lib/validators/schemas';
 import { EKTALLY_LOGO_LIGHT_URL, EKTALLY_LOGO_URL } from '../lib/utils';
-import { Button } from '../components/ui';
+import { Button, Input } from '../components/ui';
 import { LanguageToggle } from '../components/ui/LanguageToggle';
 import { ThemeToggle } from '../components/ui/ThemeToggle';
 import { PWAInstallButton } from '../components/ui/PWAControls';
@@ -32,6 +34,8 @@ const GoogleMark: React.FC = () => (
   </svg>
 );
 
+type AuthTab = 'login' | 'register';
+
 export const LoginPage: React.FC = () => {
   const {
     user,
@@ -39,6 +43,8 @@ export const LoginPage: React.FC = () => {
     verifyingTenant,
     isAuthorized,
     authError,
+    loginWithEmail,
+    registerWithEmail,
     loginWithGoogle,
     logout,
     clearError,
@@ -46,8 +52,26 @@ export const LoginPage: React.FC = () => {
   const { language, t } = useLanguage();
   const { theme, isDark } = useTheme();
 
+  const [activeTab, setActiveTab] = useState<AuthTab>('login');
   const [submitting, setSubmitting] = useState(false);
+  const [googleSubmitting, setGoogleSubmitting] = useState(false);
   const [mobileAuthOpen, setMobileAuthOpen] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  // Sign In fields
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
+
+  // Sign Up fields
+  const [regName, setRegName] = useState('');
+  const [regBusiness, setRegBusiness] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regConfirmPassword, setRegConfirmPassword] = useState('');
+  const [showRegPassword, setShowRegPassword] = useState(false);
+  const [showRegConfirmPassword, setShowRegConfirmPassword] = useState(false);
 
   const isLockedAuthPanel =
     verifyingTenant || Boolean(user && !isAuthorized && Boolean(authError));
@@ -78,11 +102,36 @@ export const LoginPage: React.FC = () => {
     return <Navigate to="/" replace />;
   }
 
-  const handleGoogleSignIn = async () => {
+  const switchTab = (next: AuthTab) => {
+    setActiveTab(next);
+    setLocalError(null);
     clearError();
+  };
+
+  const handleEmailSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalError(null);
+    clearError();
+
+    const parsed = loginSchema.safeParse({
+      email: loginEmail,
+      password: loginPassword,
+      rememberMe,
+    });
+    if (!parsed.success) {
+      setLocalError(
+        translateValidationMessage(
+          parsed.error.issues[0]?.message,
+          language,
+          t.authErrors.signInFailed
+        )
+      );
+      return;
+    }
+
     setSubmitting(true);
     try {
-      await loginWithGoogle();
+      await loginWithEmail(parsed.data.email, parsed.data.password, parsed.data.rememberMe);
     } catch {
       // authError handled by context
     } finally {
@@ -90,10 +139,67 @@ export const LoginPage: React.FC = () => {
     }
   };
 
-  const handleOpenMobileAuth = () => {
+  const handleEmailRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalError(null);
     clearError();
+
+    const parsed = registerSchema.safeParse({
+      displayName: regName,
+      businessName: regBusiness,
+      email: regEmail,
+      password: regPassword,
+      confirmPassword: regConfirmPassword,
+    });
+    if (!parsed.success) {
+      setLocalError(
+        translateValidationMessage(
+          parsed.error.issues[0]?.message,
+          language,
+          t.authErrors.registerFailed
+        )
+      );
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await registerWithEmail({
+        displayName: parsed.data.displayName,
+        businessName: parsed.data.businessName,
+        email: parsed.data.email,
+        password: parsed.data.password,
+        confirmPassword: parsed.data.confirmPassword,
+      });
+    } catch {
+      // authError handled by context
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setLocalError(null);
+    clearError();
+    setGoogleSubmitting(true);
+    try {
+      await loginWithGoogle();
+    } catch {
+      // authError handled by context
+    } finally {
+      setGoogleSubmitting(false);
+    }
+  };
+
+  const handleOpenMobileAuth = (tab: AuthTab = 'login') => {
+    setLocalError(null);
+    clearError();
+    setActiveTab(tab);
     setMobileAuthOpen(true);
   };
+
+  const displayedError = localError || authError;
+  const anyBusy = submitting || googleSubmitting;
 
   return (
     <div className="relative min-h-[max(100vh,100dvh)] w-full overflow-x-hidden bg-[#f8fafc] dark:bg-[#050507] text-slate-900 dark:text-zinc-100 flex flex-col justify-between lg:grid lg:grid-cols-2 lg:grid-rows-[1fr_auto]">
@@ -130,7 +236,7 @@ export const LoginPage: React.FC = () => {
         <BotanicalBackdropCanvas theme={theme} />
       </div>
 
-      {/* 1. Brand Mark & Hero Statement (Mobile: Top-aligned compact hero | Desktop: Left Top/Center) */}
+      {/* 1. Brand Mark & Hero Statement */}
       <div className="relative z-10 lg:col-start-1 lg:row-start-1 flex-1 flex flex-col justify-start lg:justify-between px-4 pt-4 pb-2 sm:p-10 sm:pt-8 sm:pb-6 lg:p-14 lg:pb-8">
         <div className="flex items-center justify-between gap-2">
           <img
@@ -144,7 +250,15 @@ export const LoginPage: React.FC = () => {
             <LanguageToggle compactMobile />
             <button
               type="button"
-              onClick={handleOpenMobileAuth}
+              onClick={() => handleOpenMobileAuth('register')}
+              className="lg:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[38px] text-xs font-medium rounded-lg border border-emerald-300 dark:border-[#4ade80]/30 bg-white/90 dark:bg-[#121214] text-slate-800 dark:text-zinc-200 hover:border-[#22c55e] active:scale-[0.97] transition-all duration-200 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <UserPlus className="w-3.5 h-3.5 text-[#16a34a] dark:text-[#4ade80]" aria-hidden="true" />
+              <span>{language === 'bn' ? 'সাইন আপ' : 'Sign Up'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleOpenMobileAuth('login')}
               className="lg:hidden inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] text-xs font-semibold rounded-lg bg-[#22c55e] text-zinc-950 hover:bg-[#4ade80] active:scale-[0.97] transition-all duration-200 shadow-[0_0_20px_-4px_rgba(34,197,94,0.4)] cursor-pointer whitespace-nowrap shrink-0"
             >
               <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
@@ -186,14 +300,14 @@ export const LoginPage: React.FC = () => {
               ? 'max-lg:bg-[#030604]/75 max-lg:backdrop-blur-md max-lg:opacity-100 max-lg:visible max-lg:pointer-events-auto'
               : 'max-lg:bg-slate-900/45 max-lg:backdrop-blur-md max-lg:opacity-100 max-lg:visible max-lg:pointer-events-auto'
             : 'max-lg:bg-transparent max-lg:backdrop-blur-none max-lg:opacity-0 max-lg:invisible max-lg:pointer-events-none'
-        } lg:relative lg:z-10 lg:col-start-2 lg:row-start-1 lg:row-span-2 lg:flex lg:items-center lg:justify-center lg:p-16 lg:overflow-hidden`}
+        } lg:relative lg:z-10 lg:col-start-2 lg:row-start-1 lg:row-span-2 lg:flex lg:items-center lg:justify-center lg:p-12 xl:p-16 lg:overflow-hidden`}
       >
         <div
           aria-hidden="true"
           className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[480px] h-[480px] rounded-full bg-[#22c55e]/[0.08] blur-[120px]"
         />
         <div
-          className={`relative z-10 w-full max-w-md bg-white/95 dark:bg-[#0e1012]/95 backdrop-blur-md border border-emerald-200 dark:border-[#4ade80]/20 rounded-2xl sm:rounded-xl p-5 sm:p-8 shadow-xl dark:shadow-[0_24px_80px_-16px_rgba(34,197,94,0.22)] max-lg:my-auto max-lg:transition-[transform,opacity,filter] max-lg:duration-[350ms] max-lg:ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          className={`relative z-10 w-full max-w-md bg-white/95 dark:bg-[#0e1012]/95 backdrop-blur-md border border-emerald-200 dark:border-[#4ade80]/20 rounded-2xl sm:rounded-xl p-5 sm:p-7 shadow-xl dark:shadow-[0_24px_80px_-16px_rgba(34,197,94,0.22)] max-lg:my-auto max-lg:transition-[transform,opacity,filter] max-lg:duration-[350ms] max-lg:ease-[cubic-bezier(0.22,1,0.36,1)] ${
             showMobilePanel
               ? 'max-lg:translate-y-0 max-lg:scale-100 max-lg:opacity-100 max-lg:blur-0'
               : 'max-lg:translate-y-8 max-lg:scale-[0.92] max-lg:opacity-0 max-lg:blur-[2px]'
@@ -209,15 +323,15 @@ export const LoginPage: React.FC = () => {
               <X className="w-4 h-4" />
             </button>
           )}
-          <div className="mb-4 sm:mb-6 pr-9 lg:pr-0">
-            <div className="inline-flex items-center gap-1.5 text-[11px] sm:text-xs font-medium text-[#16a34a] dark:text-[#4ade80] mb-1.5 sm:mb-2">
+          <div className="mb-4 sm:mb-5 pr-9 lg:pr-0">
+            <div className="inline-flex items-center gap-1.5 text-[11px] sm:text-xs font-medium text-[#16a34a] dark:text-[#4ade80] mb-1.5">
               <Lock className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
               <span>{t.login.workspaceTag}</span>
             </div>
             <h2 className="text-lg sm:text-xl font-semibold text-slate-900 dark:text-zinc-100 tracking-tight">
-              {t.login.signInTitle}
+              {activeTab === 'login' ? t.login.signInTitle : t.login.registerTitle}
             </h2>
-            <p className="text-xs text-slate-600 dark:text-zinc-400 mt-1.5 leading-relaxed">
+            <p className="text-xs text-slate-600 dark:text-zinc-400 mt-1 leading-relaxed">
               {t.login.authSubtitle}
             </p>
           </div>
@@ -236,9 +350,46 @@ export const LoginPage: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-4">
-              {authError && (
-                <div className="border border-red-500/30 bg-red-500/10 rounded-lg p-3 text-xs text-red-700 dark:text-red-300 leading-relaxed space-y-2">
-                  <p>{authError}</p>
+              {/* Sign In / Create Account Tab Switcher */}
+              <div
+                role="tablist"
+                aria-label="Authentication mode"
+                className="grid grid-cols-2 p-1 rounded-lg bg-zinc-100 dark:bg-[#14171a] border border-zinc-200 dark:border-[#27272a]"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'login'}
+                  onClick={() => switchTab('login')}
+                  className={`py-2 px-3 rounded-md text-xs font-medium transition-all cursor-pointer ${
+                    activeTab === 'login'
+                      ? 'bg-white dark:bg-[#09090b] text-slate-900 dark:text-zinc-100 shadow-sm border border-zinc-200/80 dark:border-[#27272a]'
+                      : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  {t.login.signInTab}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'register'}
+                  onClick={() => switchTab('register')}
+                  className={`py-2 px-3 rounded-md text-xs font-medium transition-all cursor-pointer ${
+                    activeTab === 'register'
+                      ? 'bg-white dark:bg-[#09090b] text-slate-900 dark:text-zinc-100 shadow-sm border border-zinc-200/80 dark:border-[#27272a]'
+                      : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  {t.login.createAccountTab}
+                </button>
+              </div>
+
+              {displayedError && (
+                <div
+                  role="alert"
+                  className="border border-red-500/30 bg-red-500/10 rounded-lg p-3 text-xs text-red-700 dark:text-red-300 leading-relaxed space-y-2"
+                >
+                  <p>{displayedError}</p>
                   {user && !isAuthorized && (
                     <button
                       type="button"
@@ -252,28 +403,224 @@ export const LoginPage: React.FC = () => {
                 </div>
               )}
 
+              {activeTab === 'login' ? (
+                <form onSubmit={handleEmailSignIn} className="space-y-3.5" noValidate>
+                  <Input
+                    label={t.login.emailAddress}
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    placeholder={t.login.emailPlaceholder}
+                  />
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="login-password"
+                      className="block text-xs font-medium text-zinc-700 dark:text-zinc-300"
+                    >
+                      {t.login.password}
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="login-password"
+                        type={showLoginPassword ? 'text' : 'password'}
+                        required
+                        autoComplete="current-password"
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        placeholder={t.login.passwordPlaceholderLogin}
+                        className="w-full px-3 py-2 pr-11 text-base sm:text-sm min-h-[42px] sm:min-h-0 bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#22c55e] focus:ring-1 focus:ring-[#22c55e]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowLoginPassword((prev) => !prev)}
+                        aria-label={showLoginPassword ? t.login.hidePassword : t.login.showPassword}
+                        className="absolute right-0.5 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] sm:min-h-[34px] sm:min-w-[34px] inline-flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 rounded-md cursor-pointer"
+                      >
+                        {showLoginPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-zinc-400 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded border-zinc-300 dark:border-zinc-700 accent-[#22c55e]"
+                    />
+                    <span>{t.login.rememberSession}</span>
+                  </label>
+
+                  <Button
+                    type="submit"
+                    disabled={anyBusy}
+                    className="w-full min-h-[44px] py-2.5"
+                  >
+                    <LogIn className="w-4 h-4" />
+                    <span>{submitting ? t.login.signingIn : t.login.signInWithEmail}</span>
+                  </Button>
+                </form>
+              ) : (
+                <form onSubmit={handleEmailRegister} className="space-y-3" noValidate>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Input
+                      label={t.login.yourName}
+                      type="text"
+                      required
+                      maxLength={120}
+                      autoComplete="name"
+                      value={regName}
+                      onChange={(e) => setRegName(e.target.value)}
+                      placeholder={t.login.namePlaceholder}
+                    />
+                    <Input
+                      label={t.login.businessName}
+                      type="text"
+                      required
+                      maxLength={140}
+                      value={regBusiness}
+                      onChange={(e) => setRegBusiness(e.target.value)}
+                      placeholder={t.login.businessPlaceholder}
+                    />
+                  </div>
+
+                  <Input
+                    label={t.login.emailAddress}
+                    type="email"
+                    required
+                    maxLength={254}
+                    autoComplete="email"
+                    value={regEmail}
+                    onChange={(e) => setRegEmail(e.target.value)}
+                    placeholder={t.login.emailPlaceholder}
+                  />
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="reg-password"
+                        className="block text-xs font-medium text-zinc-700 dark:text-zinc-300"
+                      >
+                        {t.login.password}
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="reg-password"
+                          type={showRegPassword ? 'text' : 'password'}
+                          required
+                          minLength={8}
+                          maxLength={128}
+                          autoComplete="new-password"
+                          value={regPassword}
+                          onChange={(e) => setRegPassword(e.target.value)}
+                          placeholder={t.login.passwordPlaceholderRegister}
+                          className="w-full px-3 py-2 pr-10 text-base sm:text-sm min-h-[42px] sm:min-h-0 bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#22c55e] focus:ring-1 focus:ring-[#22c55e]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowRegPassword((prev) => !prev)}
+                          aria-label={showRegPassword ? t.login.hidePassword : t.login.showPassword}
+                          className="absolute right-0.5 top-1/2 -translate-y-1/2 min-h-[38px] min-w-[38px] sm:min-h-[32px] sm:min-w-[32px] inline-flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 rounded-md cursor-pointer"
+                        >
+                          {showRegPassword ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="reg-confirm-password"
+                        className="block text-xs font-medium text-zinc-700 dark:text-zinc-300"
+                      >
+                        {t.login.confirmPassword}
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="reg-confirm-password"
+                          type={showRegConfirmPassword ? 'text' : 'password'}
+                          required
+                          minLength={8}
+                          maxLength={128}
+                          autoComplete="new-password"
+                          value={regConfirmPassword}
+                          onChange={(e) => setRegConfirmPassword(e.target.value)}
+                          placeholder={t.login.reenterPassword}
+                          className="w-full px-3 py-2 pr-10 text-base sm:text-sm min-h-[42px] sm:min-h-0 bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#22c55e] focus:ring-1 focus:ring-[#22c55e]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowRegConfirmPassword((prev) => !prev)}
+                          aria-label={
+                            showRegConfirmPassword ? t.login.hidePassword : t.login.showPassword
+                          }
+                          className="absolute right-0.5 top-1/2 -translate-y-1/2 min-h-[38px] min-w-[38px] sm:min-h-[32px] sm:min-w-[32px] inline-flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 rounded-md cursor-pointer"
+                        >
+                          {showRegConfirmPassword ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <Button
+                    type="submit"
+                    disabled={anyBusy}
+                    className="w-full min-h-[44px] py-2.5"
+                  >
+                    <UserPlus className="w-4 h-4" />
+                    <span>
+                      {submitting ? t.login.creatingWorkspace : t.login.createPrivateAccount}
+                    </span>
+                  </Button>
+                </form>
+              )}
+
+              {/* Divider + Continue with Google */}
+              <div className="relative flex items-center py-0.5">
+                <div className="flex-grow border-t border-zinc-200 dark:border-[#27272a]" />
+                <span className="mx-3 shrink text-[11px] uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+                  {language === 'bn' ? 'অথবা' : 'or'}
+                </span>
+                <div className="flex-grow border-t border-zinc-200 dark:border-[#27272a]" />
+              </div>
+
               <Button
                 type="button"
+                variant="secondary"
                 onClick={handleGoogleSignIn}
-                disabled={submitting}
-                className="w-full min-h-[44px] py-2.5 flex items-center justify-center gap-2.5"
+                disabled={anyBusy}
+                className="w-full min-h-[42px] py-2 flex items-center justify-center gap-2.5"
               >
                 <GoogleMark />
                 <span>
-                  {submitting
+                  {googleSubmitting
                     ? t.login.signingIn
                     : language === 'bn'
-                    ? 'Google দিয়ে সাইন ইন করুন'
+                    ? 'Google দিয়ে চালিয়ে যান'
                     : 'Continue with Google'}
                 </span>
               </Button>
 
-              <div className="rounded-lg border border-zinc-200 dark:border-[#27272a] bg-zinc-50/70 dark:bg-[#121214] px-3.5 py-3 flex items-start gap-2.5">
+              <div className="rounded-lg border border-zinc-200 dark:border-[#27272a] bg-zinc-50/70 dark:bg-[#121214] px-3.5 py-2.5 flex items-start gap-2.5">
                 <ShieldCheck className="w-4 h-4 text-[#16a34a] dark:text-[#4ade80] shrink-0 mt-0.5" />
-                <p className="text-[11px] sm:text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
+                <p className="text-[11px] text-slate-600 dark:text-zinc-400 leading-relaxed">
                   {language === 'bn'
-                    ? 'আপনার Google অ্যাকাউন্ট দিয়ে নিরাপদভাবে সাইন ইন করুন। প্রথমবার লগইনেই আপনার জন্য আলাদা ওয়ার্কস্পেস তৈরি হয়ে যাবে।'
-                    : 'Sign in securely with your Google account. Your private business and personal workspace is set up automatically on first sign-in.'}
+                    ? 'আপনার পাসওয়ার্ড সার্ভারে এনক্রিপ্টেড (scrypt) এবং প্রতিটি অ্যাকাউন্টের ডেটা আলাদা সেশন টোকেনে সুরক্ষিত।'
+                    : 'Passwords are encrypted server-side and every workspace is strictly isolated per authenticated account.'}
                 </p>
               </div>
             </div>
@@ -281,7 +628,7 @@ export const LoginPage: React.FC = () => {
         </div>
       </div>
 
-      {/* 3. Architectural Highlights & Footer (Mobile: Compact bottom | Desktop: Left Bottom) */}
+      {/* 3. Architectural Highlights & Footer */}
       <div className="relative z-10 lg:col-start-1 lg:row-start-2 px-4 pt-2 pb-4 sm:px-10 sm:pb-8 lg:px-14 lg:pt-0 lg:pb-10">
         <div className="lg:border-t lg:border-[#22c55e]/15 pt-2 lg:pt-5 grid grid-cols-2 gap-3 sm:gap-5 max-w-xl">
           <div>

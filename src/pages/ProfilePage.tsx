@@ -402,7 +402,7 @@ export const ProfilePage: React.FC = () => {
                           id="profile-new-password"
                           type={showNewPassword ? 'text' : 'password'}
                           required
-                          minLength={6}
+                          minLength={8}
                           maxLength={128}
                           autoComplete="new-password"
                           value={newPassword}
@@ -439,7 +439,7 @@ export const ProfilePage: React.FC = () => {
                           id="profile-confirm-password"
                           type={showConfirmPassword ? 'text' : 'password'}
                           required
-                          minLength={6}
+                          minLength={8}
                           maxLength={128}
                           autoComplete="new-password"
                           value={confirmPassword}

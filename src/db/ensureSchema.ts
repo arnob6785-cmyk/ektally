@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, isDatabaseConfigured } from './index.ts';
 
 let schemaEnsured = false;
 
@@ -33,13 +33,18 @@ async function execDdlSafe(statement: ReturnType<typeof sql>): Promise<void> {
  */
 export async function ensureDatabaseSchema(): Promise<void> {
   if (schemaEnsured) return;
+  if (!isDatabaseConfigured) {
+    schemaEnsured = true;
+    return;
+  }
 
   const existingCols = await db.execute(sql`
     SELECT table_name, column_name
     FROM information_schema.columns
     WHERE table_schema = 'public'
       AND (
-        (table_name = 'user_settings' AND column_name = 'fraud_threshold_percent')
+        (table_name = 'users' AND column_name IN ('password_hash', 'auth_provider'))
+        OR (table_name = 'user_settings' AND column_name = 'fraud_threshold_percent')
         OR (table_name = 'expenses' AND column_name IN ('source_product_id', 'source_stock_log_id'))
         OR (table_name = 'customers' AND column_name IN ('return_reason', 'source', 'approval_status', 'external_order_id'))
         OR (table_name = 'business_partners' AND column_name = 'paid_amount')
@@ -51,6 +56,14 @@ export async function ensureDatabaseSchema(): Promise<void> {
   const rows = Array.isArray(existingCols?.rows) ? existingCols.rows : [];
   const has = (t: string, c: string) =>
     rows.some((r) => String(r.table_name) === t && String(r.column_name) === c);
+
+  if (!has('users', 'password_hash') || !has('users', 'auth_provider')) {
+    await execDdlSafe(sql`
+      ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS password_hash text NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS auth_provider text NOT NULL DEFAULT 'google';
+    `);
+  }
 
   if (!has('user_settings', 'fraud_threshold_percent')) {
     await execDdlSafe(sql`

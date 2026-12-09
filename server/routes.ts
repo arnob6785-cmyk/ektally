@@ -4,15 +4,29 @@ import { z } from 'zod';
 import {
   assertSafeId,
   type AuthedRequest,
+  checkAuthRateLimit,
+  clearFailedLoginAttempts,
+  clearSessionCookie,
   enforceCsrfHeader,
+  getClientIp,
+  hashPassword,
   isAdminEmail,
+  isLoginLocked,
+  recordFailedLoginAttempt,
   requireAdmin,
   requireAuth,
+  resolveAuthUserFromRequest,
+  setSessionCookie,
+  signSessionToken,
+  verifyPassword,
 } from './auth.ts';
-import { adminAuth } from '../src/lib/firebase-admin.ts';
 import {
-  getOrCreateUser,
+  createPasswordUserInDb,
+  getUserByEmailInDb,
+  getUserByUidInDb,
+  normalizeAuthEmail,
   recordUserLoginInDb,
+  updateUserPasswordHashInDb,
   updateUserProfileInDb,
 } from '../src/db/users.ts';
 import {
@@ -78,9 +92,12 @@ import {
   upsertWebsiteIntegrationInDb,
 } from '../src/db/ledger.ts';
 import {
+  changePasswordSchema,
   expenseImportBatchSchema,
   fraudThresholdSchema,
+  loginSchema,
   phoneCheckSchema,
+  registerSchema,
   websiteIntegrationSchema,
 } from '../src/lib/validators/schemas.ts';
 
@@ -363,45 +380,225 @@ export function createApiRouter(): express.Router {
   router.use(enforceCsrfHeader);
 
   // =========================================================================
-  // Auth Endpoints (Firebase Auth)
+  // Auth Endpoints (Email/Password + Google Firebase Auth)
   // =========================================================================
 
   router.get('/auth/me', async (req, res) => {
-    const authHeader = String(req.headers.authorization || '').trim();
-    if (!authHeader.toLowerCase().startsWith('bearer ')) {
-      res.json({ user: null, isAdmin: false });
-      return;
-    }
-    const token = authHeader.slice(7).trim();
-    if (!token) {
-      res.json({ user: null, isAdmin: false });
-      return;
-    }
     try {
-      const decoded = await adminAuth.verifyIdToken(token);
-      const email = (decoded.email || `${decoded.uid}@firebase.local`).trim();
-      const adminFlag = isAdminEmail(email);
-      const dbUser = await getOrCreateUser({
-        uid: decoded.uid,
-        email,
-        displayName: decoded.name || '',
-        photoUrl: decoded.picture || '',
+      const authed = await resolveAuthUserFromRequest(req);
+      if (!authed) {
+        res.json({ user: null, isAdmin: false });
+        return;
+      }
+      res.json({
+        user: {
+          uid: authed.uid,
+          email: authed.email,
+          displayName: authed.displayName,
+          photoURL: authed.photoURL,
+          emailVerified: authed.emailVerified,
+          authProvider: authed.authProvider,
+        },
+        isAdmin: Boolean(authed.isAdmin),
+      });
+    } catch {
+      res.json({ user: null, isAdmin: false });
+    }
+  });
+
+  router.post('/auth/register', async (req, res, next) => {
+    try {
+      const ip = getClientIp(req);
+      const rate = checkAuthRateLimit(`register:${ip}`, 12, 15 * 60 * 1000);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({
+          error: 'Too many signup attempts. Please wait a few minutes and try again.',
+        });
+        return;
+      }
+
+      const parsed = registerSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Invalid registration details.',
+        });
+        return;
+      }
+
+      const cleanEmail = normalizeAuthEmail(parsed.data.email);
+      const existing = await getUserByEmailInDb(cleanEmail);
+      if (existing) {
+        res.status(409).json({
+          error: 'An account with this email already exists. Please sign in instead.',
+          code: 'auth/email-already-in-use',
+        });
+        return;
+      }
+
+      const passwordHash = await hashPassword(parsed.data.password);
+      const adminFlag = isAdminEmail(cleanEmail);
+      const created = await createPasswordUserInDb({
+        email: cleanEmail,
+        displayName: parsed.data.displayName,
+        passwordHash,
         isAdmin: adminFlag,
       });
 
+      await ensureWorkspaceDefaultsInDb(
+        {
+          uid: created.uid,
+          email: created.email,
+          displayName: created.displayName,
+        },
+        {
+          businessName: parsed.data.businessName,
+          ownerName: parsed.data.displayName,
+        }
+      );
+
+      const ttlSeconds = 60 * 60 * 24 * 7;
+      const token = signSessionToken({ uid: created.uid, email: created.email }, ttlSeconds);
+      setSessionCookie(res, req, token, ttlSeconds);
+
+      res.status(201).json({
+        token,
+        user: {
+          uid: created.uid,
+          email: created.email,
+          displayName: created.displayName,
+          photoURL: created.photoUrl,
+          emailVerified: true,
+          authProvider: 'password',
+        },
+        isAdmin: Boolean(created.isAdmin || adminFlag),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/login', async (req, res, next) => {
+    try {
+      const ip = getClientIp(req);
+      const rate = checkAuthRateLimit(`login:${ip}`, 30, 15 * 60 * 1000);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({
+          error: 'Too many sign-in attempts. Please wait a few minutes and try again.',
+          code: 'auth/too-many-requests',
+        });
+        return;
+      }
+
+      const parsed = loginSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Enter a valid email and password.',
+        });
+        return;
+      }
+
+      const cleanEmail = normalizeAuthEmail(parsed.data.email);
+      const lock = isLoginLocked(ip, cleanEmail);
+      if (lock.locked) {
+        res.setHeader('Retry-After', String(lock.retryAfterSec));
+        res.status(429).json({
+          error: 'Too many failed sign-in attempts. Please wait 10 minutes before trying again.',
+          code: 'auth/too-many-requests',
+        });
+        return;
+      }
+
+      const dbUser = await getUserByEmailInDb(cleanEmail);
+      const passwordOk =
+        dbUser && dbUser.passwordHash
+          ? await verifyPassword(parsed.data.password, dbUser.passwordHash)
+          : false;
+
+      if (!dbUser || !passwordOk) {
+        recordFailedLoginAttempt(ip, cleanEmail);
+        res.status(401).json({
+          error: 'Invalid email or password.',
+          code: 'auth/invalid-credential',
+        });
+        return;
+      }
+
+      clearFailedLoginAttempts(ip, cleanEmail);
+      await recordUserLoginInDb(dbUser.uid, true);
+
+      const ttlSeconds = parsed.data.rememberMe ? 60 * 60 * 24 * 7 : 60 * 60 * 12;
+      const token = signSessionToken({ uid: dbUser.uid, email: dbUser.email }, ttlSeconds);
+      setSessionCookie(res, req, token, ttlSeconds);
+
+      const adminFlag = Boolean(dbUser.isAdmin || isAdminEmail(dbUser.email));
       res.json({
+        token,
         user: {
           uid: dbUser.uid,
           email: dbUser.email,
           displayName: dbUser.displayName,
           photoURL: dbUser.photoUrl,
-          emailVerified: Boolean(decoded.email_verified ?? true),
+          emailVerified: true,
+          authProvider: 'password',
         },
-        isAdmin: Boolean(dbUser.isAdmin || adminFlag),
+        isAdmin: adminFlag,
       });
-    } catch {
-      res.json({ user: null, isAdmin: false });
+    } catch (err) {
+      next(err);
     }
+  });
+
+  router.post('/auth/change-password', requireAuth, async (req, res, next) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const ip = getClientIp(req);
+      const rate = checkAuthRateLimit(`chgpw:${ip}:${authed.uid}`, 10, 15 * 60 * 1000);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        res.status(429).json({ error: 'Too many password change attempts. Please wait and try again.' });
+        return;
+      }
+
+      const parsed = changePasswordSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Check your password entries.',
+        });
+        return;
+      }
+
+      const dbUser = await getUserByUidInDb(authed.uid);
+      if (!dbUser || !dbUser.passwordHash) {
+        res.status(400).json({
+          error: 'Password change is unavailable for Google sign-in accounts.',
+        });
+        return;
+      }
+
+      const currentOk = await verifyPassword(parsed.data.currentPassword, dbUser.passwordHash);
+      if (!currentOk) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+
+      const newHash = await hashPassword(parsed.data.newPassword);
+      await updateUserPasswordHashInDb(authed.uid, newHash);
+
+      const ttlSeconds = 60 * 60 * 24 * 7;
+      const token = signSessionToken({ uid: dbUser.uid, email: dbUser.email }, ttlSeconds);
+      setSessionCookie(res, req, token, ttlSeconds);
+
+      res.json({ ok: true, token });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/logout', (req, res) => {
+    clearSessionCookie(res, req);
+    res.json({ ok: true });
   });
 
   router.put('/auth/profile', requireAuth, async (req, res, next) => {

@@ -2,8 +2,12 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { useLanguage } from '../context/LanguageContext';
 import { AppUser, UserProfileData } from '../types';
 import {
+  changePasswordApi,
   emitAuthSession,
+  fetchServerSession,
   getCurrentAuthUser,
+  registerWithEmail as registerWithEmailApi,
+  signInWithEmail as signInWithEmailApi,
   signInWithGoogle,
   signOutUser,
   subscribeAuthSession,
@@ -12,6 +16,14 @@ import {
 import { ApiError } from '../lib/api/client';
 import { dbService } from '../lib/api/db';
 import { processAvatarImage } from '../lib/api/storage';
+
+interface RegisterInput {
+  displayName: string;
+  businessName: string;
+  email: string;
+  password: string;
+  confirmPassword: string;
+}
 
 interface AuthContextValue {
   user: AppUser | null;
@@ -24,6 +36,8 @@ interface AuthContextValue {
   isAuthorized: boolean;
   isAdmin: boolean;
   authError: string | null;
+  loginWithEmail: (email: string, password: string, rememberMe?: boolean) => Promise<void>;
+  registerWithEmail: (input: RegisterInput) => Promise<void>;
   loginWithGoogle: () => Promise<void>;
   updateMyProfile: (input: {
     displayName: string;
@@ -47,15 +61,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isAdmin, setIsAdmin] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const pendingFreshLoginRef = useRef(false);
+  const activeAuthProviderRef = useRef<'google' | 'password' | null>(null);
 
   const hydrateWorkspace = useCallback(
-    async (nextUser: AppUser, recordLogin: boolean) => {
+    async (
+      nextUser: AppUser,
+      recordLogin: boolean,
+      businessName?: string
+    ) => {
       setVerifyingTenant(true);
       try {
         const result = await dbService.bootstrapWorkspace(nextUser, {
+          businessName,
           ownerName: nextUser.displayName || undefined,
           recordLogin,
         });
+        activeAuthProviderRef.current = nextUser.authProvider || 'google';
         setUser(nextUser);
         setIsAuthorized(true);
         setIsAdmin(Boolean(result.isAdmin));
@@ -77,10 +98,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     let active = true;
+    let serverSessionChecked = false;
 
     const unsubSession = subscribeAuthSession((session) => {
       if (!active) return;
       if (!session.user) {
+        activeAuthProviderRef.current = null;
         setUser(null);
         setUserProfile(null);
         setIsAuthorized(false);
@@ -88,15 +111,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setVerifyingTenant(false);
         setAuthLoading(false);
       } else {
+        activeAuthProviderRef.current = session.user.authProvider || null;
         setUser(session.user);
         setIsAdmin(session.isAdmin);
       }
     });
 
+    const restoreCookieSession = async () => {
+      const serverSession = await fetchServerSession();
+      serverSessionChecked = true;
+      if (!active) return;
+      if (serverSession.user && serverSession.user.authProvider === 'password') {
+        await hydrateWorkspace(serverSession.user, false);
+        return;
+      }
+      if (!activeAuthProviderRef.current) {
+        setAuthLoading(false);
+      }
+    };
+
     const unsubFirebase = subscribeFirebaseAuthState(async (fbUser) => {
       if (!active) return;
       if (!fbUser) {
         pendingFreshLoginRef.current = false;
+        if (activeAuthProviderRef.current === 'password') {
+          return;
+        }
+        if (!serverSessionChecked) {
+          return;
+        }
         setUser(null);
         setUserProfile(null);
         setIsAuthorized(false);
@@ -110,6 +153,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       pendingFreshLoginRef.current = false;
       await hydrateWorkspace(fbUser, isFreshLogin);
     });
+
+    restoreCookieSession();
 
     return () => {
       active = false;
@@ -144,6 +189,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ? 'ব্রাউজারে পপ-আপ ব্লক করা হয়েছে। অনুগ্রহ করে পপ-আপ অনুমতি দিন।'
           : 'Sign-in popup was blocked by your browser. Please allow popups and try again.';
       }
+      if (code === 'auth/email-already-in-use') {
+        return t.authErrors.emailInUse;
+      }
+      if (code === 'auth/invalid-credential') {
+        return t.authErrors.invalidCredential;
+      }
+      if (code === 'auth/too-many-requests') {
+        return t.authErrors.tooManyRequests;
+      }
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         return language === 'bn'
           ? 'সার্ভারের সাথে সংযোগ করতে ইন্টারনেট সংযোগ প্রয়োজন।'
@@ -154,7 +208,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       return err instanceof Error && err.message ? err.message : fallback;
     },
-    [language]
+    [language, t.authErrors.emailInUse, t.authErrors.invalidCredential, t.authErrors.tooManyRequests]
+  );
+
+  const loginWithEmail = useCallback(
+    async (email: string, password: string, rememberMe = true) => {
+      setAuthError(null);
+      try {
+        const res = await signInWithEmailApi(email, password, rememberMe);
+        await hydrateWorkspace(res.user, false);
+      } catch (err) {
+        dbService.clearSessionLoginMarker();
+        setAuthError(mapAuthError(err, t.authErrors.signInFailed));
+        throw err;
+      }
+    },
+    [hydrateWorkspace, mapAuthError, t.authErrors.signInFailed]
+  );
+
+  const registerWithEmail = useCallback(
+    async (input: RegisterInput) => {
+      setAuthError(null);
+      try {
+        const res = await registerWithEmailApi(input);
+        await hydrateWorkspace(res.user, false, input.businessName);
+      } catch (err) {
+        dbService.clearSessionLoginMarker();
+        setAuthError(mapAuthError(err, t.authErrors.registerFailed));
+        throw err;
+      }
+    },
+    [hydrateWorkspace, mapAuthError, t.authErrors.registerFailed]
   );
 
   const loginWithGoogle = useCallback(async () => {
@@ -217,13 +301,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [isAdmin, user, userProfile]
   );
 
-  const changeMyPassword = useCallback(async () => {
-    throw new Error(t.profile.providerNoPassword);
-  }, [t.profile.providerNoPassword]);
+  const changeMyPassword = useCallback(
+    async (currentPassword: string, newPassword: string) => {
+      if (user?.authProvider !== 'password') {
+        throw new Error(t.profile.providerNoPassword);
+      }
+      await changePasswordApi({
+        currentPassword,
+        newPassword,
+        confirmPassword: newPassword,
+      });
+    },
+    [t.profile.providerNoPassword, user?.authProvider]
+  );
 
   const logout = useCallback(async () => {
     const currentUid = user?.uid;
     pendingFreshLoginRef.current = false;
+    activeAuthProviderRef.current = null;
     setAuthError(null);
     setIsAdmin(false);
     setIsAuthorized(false);
@@ -250,12 +345,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         userProfile,
         profileDisplayName,
         profilePhotoUrl,
-        canChangePassword: false,
+        canChangePassword: user?.authProvider === 'password',
         authLoading,
         verifyingTenant,
         isAuthorized,
         isAdmin,
         authError,
+        loginWithEmail,
+        registerWithEmail,
         loginWithGoogle,
         updateMyProfile,
         changeMyPassword,

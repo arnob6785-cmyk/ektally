@@ -2,8 +2,8 @@ import { z } from 'zod';
 import { isValidBdPhone, normalizeBdPhone } from '../utils';
 
 export const loginSchema = z.object({
-  email: z.string().trim().email('Enter a valid email address.'),
-  password: z.string().min(6, 'Password must be at least 6 characters.'),
+  email: z.string().trim().email('Enter a valid email address.').max(254),
+  password: z.string().min(1, 'Password is required.').max(128),
   rememberMe: z.boolean().default(true),
 });
 
@@ -12,7 +12,11 @@ export const registerSchema = z
     displayName: z.string().trim().min(2, 'Your name is required.').max(120),
     businessName: z.string().trim().min(2, 'Business or workspace name is required.').max(140),
     email: z.string().trim().email('Enter a valid email address.').max(254),
-    password: z.string().min(6, 'Password must be at least 6 characters.').max(128),
+    password: z
+      .string()
+      .min(8, 'Password must be at least 8 characters.')
+      .max(128)
+      .regex(/(?=.*[A-Za-z])(?=.*\d)/, 'Password must include at least one letter and one number.'),
     confirmPassword: z.string(),
   })
   .refine((data) => data.password === data.confirmPassword, {
@@ -620,8 +624,9 @@ export const changePasswordSchema = z
     currentPassword: z.string().min(1, 'Current password is required.').max(128),
     newPassword: z
       .string()
-      .min(6, 'Password must be at least 6 characters.')
-      .max(128),
+      .min(8, 'Password must be at least 8 characters.')
+      .max(128)
+      .regex(/(?=.*[A-Za-z])(?=.*\d)/, 'Password must include at least one letter and one number.'),
     confirmPassword: z.string().min(1, 'Please confirm your new password.').max(128),
   })
   .refine((data) => data.newPassword === data.confirmPassword, {

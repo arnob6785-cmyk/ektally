@@ -4,6 +4,7 @@ export interface AppUser {
   displayName: string | null;
   photoURL: string | null;
   emailVerified: boolean;
+  authProvider?: 'google' | 'password';
 }
 
 export interface AppTimestamp {

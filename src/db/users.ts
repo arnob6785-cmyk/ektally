@@ -1,6 +1,11 @@
+import crypto from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import { users } from './schema.ts';
+
+export function normalizeAuthEmail(email: string): string {
+  return email.trim().toLowerCase().slice(0, 254);
+}
 
 export async function getOrCreateUser(input: {
   uid: string;
@@ -10,7 +15,7 @@ export async function getOrCreateUser(input: {
   isAdmin?: boolean;
 }) {
   try {
-    const cleanEmail = input.email.trim().slice(0, 254);
+    const cleanEmail = normalizeAuthEmail(input.email);
     const cleanName = (
       input.displayName?.trim() ||
       cleanEmail.split('@')[0] ||
@@ -26,6 +31,8 @@ export async function getOrCreateUser(input: {
         email: cleanEmail,
         displayName: cleanName,
         photoUrl: cleanPhoto,
+        passwordHash: '',
+        authProvider: 'google',
         isAdmin: Boolean(input.isAdmin),
         loginCount: 1,
         firstLoginAt: now,
@@ -46,6 +53,98 @@ export async function getOrCreateUser(input: {
     return result[0];
   } catch (error) {
     console.error('Database query failed in getOrCreateUser:', error);
+    throw new Error('Database query failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function getUserByEmailInDb(email: string) {
+  try {
+    const cleanEmail = normalizeAuthEmail(email);
+    if (!cleanEmail) return null;
+    const rows = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, cleanEmail))
+      .limit(1);
+    return rows[0] ?? null;
+  } catch (error) {
+    console.error('Database query failed in getUserByEmailInDb:', error);
+    throw new Error('Database query failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function getUserByUidInDb(uid: string) {
+  try {
+    const cleanUid = uid.trim();
+    if (!cleanUid) return null;
+    const rows = await db
+      .select()
+      .from(users)
+      .where(eq(users.uid, cleanUid))
+      .limit(1);
+    return rows[0] ?? null;
+  } catch (error) {
+    console.error('Database query failed in getUserByUidInDb:', error);
+    throw new Error('Database query failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function createPasswordUserInDb(input: {
+  email: string;
+  displayName: string;
+  passwordHash: string;
+  isAdmin?: boolean;
+}) {
+  try {
+    const cleanEmail = normalizeAuthEmail(input.email);
+    const cleanName = (
+      input.displayName.trim() ||
+      cleanEmail.split('@')[0] ||
+      'Owner'
+    ).slice(0, 120);
+    const uid = `usr_${crypto.randomUUID().replace(/-/g, '')}`;
+    const now = new Date();
+
+    const [created] = await db
+      .insert(users)
+      .values({
+        uid,
+        email: cleanEmail,
+        displayName: cleanName,
+        photoUrl: '',
+        passwordHash: input.passwordHash,
+        authProvider: 'password',
+        isAdmin: Boolean(input.isAdmin),
+        loginCount: 1,
+        firstLoginAt: now,
+        lastLoginAt: now,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+
+    return created;
+  } catch (error) {
+    console.error('Database query failed in createPasswordUserInDb:', error);
+    throw new Error('Database query failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function updateUserPasswordHashInDb(uid: string, passwordHash: string) {
+  try {
+    const now = new Date();
+    const [updated] = await db
+      .update(users)
+      .set({
+        passwordHash,
+        authProvider: 'password',
+        updatedAt: now,
+      })
+      .where(eq(users.uid, uid))
+      .returning();
+    return updated ?? null;
+  } catch (error) {
+    console.error('Database query failed in updateUserPasswordHashInDb:', error);
     throw new Error('Database query failed. Please try again later.', { cause: error });
   }
 }

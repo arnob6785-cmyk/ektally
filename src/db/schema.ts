@@ -66,6 +66,8 @@ export const users = pgTable('users', {
   email: text('email').notNull(),
   displayName: text('display_name').notNull().default(''),
   photoUrl: text('photo_url').notNull().default(''),
+  passwordHash: text('password_hash').notNull().default(''),
+  authProvider: text('auth_provider').notNull().default('google'),
   isAdmin: boolean('is_admin').notNull().default(false),
   loginCount: integer('login_count').notNull().default(1),
   firstLoginAt: timestamp('first_login_at').defaultNow().notNull(),
