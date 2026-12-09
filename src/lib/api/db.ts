@@ -1705,6 +1705,7 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
     const res = await apiFetch<{
       customerId: string;
       customers: Customer[];
+      websiteIntegrations?: WebsiteIntegration[];
       activityLogs: ActivityLog[];
     }>(`/api/website-integrations/${encodeURIComponent(integration.id)}/simulate-order`, {
       method: 'POST',
@@ -1713,6 +1714,7 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
     const hydrated = hydrateTimestamps(res);
     this.patchWorkspace(user.uid, {
       customers: hydrated.customers,
+      ...(hydrated.websiteIntegrations ? { websiteIntegrations: hydrated.websiteIntegrations } : {}),
       activityLogs: hydrated.activityLogs,
     });
     return hydrated.customerId;

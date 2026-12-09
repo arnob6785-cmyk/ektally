@@ -375,6 +375,23 @@ function normalizeIncomingWebsitePayload(raw: Record<string, unknown>) {
     return raw;
   }
 
+  // Flat single-item custom website payload fallback
+  if (raw.customerName && raw.phone && raw.productName && !Array.isArray(raw.items)) {
+    return {
+      ...raw,
+      items: [
+        {
+          productId: String(raw.productId || '').slice(0, 128),
+          productName: String(raw.productName || 'Website Product').slice(0, 160),
+          productColor: String(raw.productColor || '').slice(0, 60),
+          productSize: String(raw.productSize || '').slice(0, 40),
+          quantity: Math.max(1, Number(raw.quantity) || 1),
+          unitPrice: Math.max(0, Number(raw.unitPrice) || 0),
+        },
+      ],
+    };
+  }
+
   // WooCommerce Order Webhook format
   if (raw.billing && typeof raw.billing === 'object' && Array.isArray(raw.line_items)) {
     const billing = raw.billing as Record<string, unknown>;
@@ -499,13 +516,18 @@ async function startServer() {
       }
 
       const authHeader = String(req.headers.authorization || '').trim();
-      const headerSecret = String(req.headers['x-webhook-secret'] || '').trim();
+      const headerSecret = String(
+        req.headers['x-website-secret'] || req.headers['x-webhook-secret'] || ''
+      ).trim();
       const providedToken = authHeader.toLowerCase().startsWith('bearer ')
         ? authHeader.slice(7).trim()
         : headerSecret;
 
       if (!providedToken) {
-        res.status(401).json({ error: 'Webhook secret token required in Authorization Bearer or X-Webhook-Secret.' });
+        res.status(401).json({
+          error:
+            'Webhook secret token required in X-Website-Secret, X-Webhook-Secret, or Authorization Bearer.',
+        });
         return;
       }
 
@@ -517,7 +539,13 @@ async function startServer() {
         return;
       }
 
-      const normalized = normalizeIncomingWebsitePayload((req.body || {}) as Record<string, unknown>);
+      const rawBody = (req.body || {}) as Record<string, unknown>;
+      if (rawBody.webhook_id && !rawBody.billing && !rawBody.line_items && !rawBody.items) {
+        res.json({ ok: true, ping: true });
+        return;
+      }
+
+      const normalized = normalizeIncomingWebsitePayload(rawBody);
       const parsed = websiteOrderWebhookSchema.safeParse(normalized);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid website order payload.' });

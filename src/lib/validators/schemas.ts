@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { isValidBdPhone, normalizeBdPhone } from '../utils';
+import { isValidBdPhone, normalizeBdPhone } from '../utils.ts';
 
 export const loginSchema = z.object({
   email: z.string().trim().email('Enter a valid email address.').max(254),

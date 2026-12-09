@@ -100,6 +100,31 @@ function getOrderStatusSelectStyle(status: CustomerOrderStatus | string): string
   }
 }
 
+function stripNonCloneable<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripNonCloneable(item)) as unknown as T;
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime()) as unknown as T;
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.toMillis === 'function' || typeof record.toDate === 'function') {
+    return undefined as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (typeof v === 'function' || typeof v === 'symbol' || v === undefined) continue;
+    const cleaned = stripNonCloneable(v);
+    if (cleaned !== undefined) {
+      out[k] = cleaned;
+    }
+  }
+  return out as T;
+}
+
 export const CustomersPage: React.FC = () => {
   const { user } = useAuth();
   const { t } = useLanguage();
@@ -2191,7 +2216,12 @@ export const CustomersPage: React.FC = () => {
                           className="flex-1 min-w-[100px] min-h-[40px]"
                           onClick={() =>
                             navigate('/receipts', {
-                              state: { customer: c, parcel: latestParcelByCustomer[c.id] || null },
+                              state: {
+                                customer: stripNonCloneable(c),
+                                parcel: latestParcelByCustomer[c.id]
+                                  ? stripNonCloneable(latestParcelByCustomer[c.id])
+                                  : null,
+                              },
                             })
                           }
                         >
@@ -2596,8 +2626,10 @@ export const CustomersPage: React.FC = () => {
                                 onClick={() =>
                                   navigate('/receipts', {
                                     state: {
-                                      customer: c,
-                                      parcel: latestParcelByCustomer[c.id] || null,
+                                      customer: stripNonCloneable(c),
+                                      parcel: latestParcelByCustomer[c.id]
+                                        ? stripNonCloneable(latestParcelByCustomer[c.id])
+                                        : null,
                                     },
                                   })
                                 }

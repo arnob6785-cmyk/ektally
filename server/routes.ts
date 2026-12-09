@@ -33,6 +33,7 @@ import {
   adjustProductStockInDb,
   appendActivityLogInDb,
   appendProductStockLogInDb,
+  bumpWebsiteIntegrationOrderCountInDb,
   createBusinessInDb,
   createExpenseCategoryInDb,
   deleteBusinessInDb,
@@ -68,6 +69,7 @@ import {
   listPathaoParcelsInDb,
   listProductPhotosInDb,
   listProductStockLogsInDb,
+  listWebsiteIntegrationsInDb,
   type ProductColorVariant,
   recomputePartnerSharesInDb,
   reconcileCustomerOrderInventoryInDb,
@@ -3598,6 +3600,9 @@ export function createApiRouter(): express.Router {
         false
       );
 
+      await bumpWebsiteIntegrationOrderCountInDb(integration.id, now.toISOString());
+      const websiteIntegrations = await listWebsiteIntegrationsInDb(authed.uid);
+
       const logs = await appendActivityLogInDb({
         userId: authed.uid,
         actorEmail: authed.email,
@@ -3614,6 +3619,7 @@ export function createApiRouter(): express.Router {
       res.json({
         customerId,
         customers: nextCustomers,
+        websiteIntegrations,
         activityLogs: logs,
       });
     } catch (err) {

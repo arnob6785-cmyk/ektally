@@ -1,6 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
+  Code2,
   Copy,
   Edit3,
   Globe,
@@ -26,6 +29,39 @@ const PLATFORM_LABELS: Record<WebsitePlatform, string> = {
   shopify: 'Shopify Webhook',
   custom_webhook: 'Custom Website / JSON API',
 };
+
+function buildSampleOrderJson(siteName: string) {
+  return JSON.stringify(
+    {
+      externalOrderId: 'WEB-1042',
+      customerName: 'Ayesha Rahman',
+      phone: '01711223344',
+      address: 'House 12, Road 4, Dhanmondi',
+      district: 'Dhaka',
+      deliveryCharge: 70,
+      paidAmount: 0,
+      items: [
+        {
+          productName: 'Signature Product',
+          productColor: 'Black',
+          productSize: 'L',
+          quantity: 1,
+          unitPrice: 1250,
+        },
+      ],
+      notes: `Order placed on ${siteName}`,
+    },
+    null,
+    2
+  );
+}
+
+function buildCurlExample(endpoint: string, secretPlaceholder: string, siteName: string) {
+  return `curl -X POST "${endpoint}" \\
+  -H "Content-Type: application/json" \\
+  -H "x-website-secret: ${secretPlaceholder}" \\
+  -d '${buildSampleOrderJson(siteName).replace(/\n\s*/g, ' ')}'`;
+}
 
 export const WebsiteIntegrationsCard: React.FC<WebsiteIntegrationsCardProps> = ({
   user,
@@ -53,8 +89,10 @@ export const WebsiteIntegrationsCard: React.FC<WebsiteIntegrationsCardProps> = (
   const [simulatingId, setSimulatingId] = useState<string | null>(null);
   const [rotatingId, setRotatingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [expandedGuideId, setExpandedGuideId] = useState<string | null>(null);
 
   const [revealedSecret, setRevealedSecret] = useState<{
+    siteId: string;
     siteName: string;
     secret: string;
     endpoint: string;
@@ -128,10 +166,12 @@ export const WebsiteIntegrationsCard: React.FC<WebsiteIntegrationsCardProps> = (
       );
       if (result.webhookSecretOnce) {
         setRevealedSecret({
+          siteId: result.integration.id,
           siteName: result.integration.name,
           secret: result.webhookSecretOnce,
           endpoint: buildWebhookUrl(result.integration.id),
         });
+        setExpandedGuideId(result.integration.id);
       }
       setShowForm(false);
       setEditing(null);
@@ -139,7 +179,7 @@ export const WebsiteIntegrationsCard: React.FC<WebsiteIntegrationsCardProps> = (
         type: 'ok',
         text: editing
           ? `Updated website store "${result.integration.name}".`
-          : `Connected "${result.integration.name}". Copy your webhook URL and secret key above.`,
+          : `Connected "${result.integration.name}". Copy your webhook URL and secret key, then add them to your website checkout/webhook settings.`,
       });
     } catch (err) {
       setFeedback({
@@ -157,10 +197,12 @@ export const WebsiteIntegrationsCard: React.FC<WebsiteIntegrationsCardProps> = (
     try {
       const res = await dbService.rotateWebsiteSecret(user, integ);
       setRevealedSecret({
+        siteId: integ.id,
         siteName: integ.name,
         secret: res.webhookSecretOnce,
         endpoint: buildWebhookUrl(integ.id),
       });
+      setExpandedGuideId(integ.id);
       setFeedback({ type: 'ok', text: `Generated a new webhook secret for ${integ.name}.` });
     } catch (err) {
       setFeedback({
@@ -181,7 +223,7 @@ export const WebsiteIntegrationsCard: React.FC<WebsiteIntegrationsCardProps> = (
         type: 'ok',
         text: integ.autoApprove
           ? `Test order added from ${integ.name} (auto-approved in Customer Orders).`
-          : `Test order added from ${integ.name} and queued for approval in Notification Center & Customer Orders.`,
+          : `Test order added from ${integ.name}! Open the Notification Bell (top bar) or Customers page → "Website Pending" to Approve or Reject it.`,
       });
     } catch (err) {
       setFeedback({
@@ -227,6 +269,27 @@ export const WebsiteIntegrationsCard: React.FC<WebsiteIntegrationsCardProps> = (
         </Button>
       </div>
 
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+        <div className="p-3 rounded-lg bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a]">
+          <p className="font-semibold text-zinc-900 dark:text-zinc-100">1. Website Sends Order</p>
+          <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-0.5">
+            On checkout, your website backend sends a POST request to your EkTally Endpoint URL with <code className="font-mono">x-website-secret</code>.
+          </p>
+        </div>
+        <div className="p-3 rounded-lg bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a]">
+          <p className="font-semibold text-zinc-900 dark:text-zinc-100">2. Appears in Pending Queue</p>
+          <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-0.5">
+            With Manual Approval enabled, orders show up in the top Notification Bell and on the Customers page with a <span className="text-amber-600 dark:text-amber-300 font-medium">Needs Approval</span> badge.
+          </p>
+        </div>
+        <div className="p-3 rounded-lg bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a]">
+          <p className="font-semibold text-zinc-900 dark:text-zinc-100">3. Approve &amp; Fulfill</p>
+          <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-0.5">
+            Click <strong>Approve</strong> to confirm the order and deduct product stock, or <strong>Reject</strong> to decline it before courier dispatch.
+          </p>
+        </div>
+      </div>
+
       {feedback && (
         <div
           className={`text-xs px-3 py-2.5 rounded-lg border ${
@@ -254,7 +317,7 @@ export const WebsiteIntegrationsCard: React.FC<WebsiteIntegrationsCardProps> = (
             </button>
           </div>
           <p className="text-[11px] text-zinc-700 dark:text-zinc-300">
-            Send POST requests with header <code className="font-mono">x-website-secret</code> using this secret (shown once):
+            Save this secret now (shown once) and send it in the <code className="font-mono">x-website-secret</code> header from your website server:
           </p>
           <div className="flex flex-wrap items-center gap-2 bg-white dark:bg-[#09090b] border border-emerald-200 dark:border-[#27272a] rounded-lg px-3 py-2">
             <code className="font-mono text-[11px] text-zinc-900 dark:text-zinc-100 break-all flex-1">
@@ -356,6 +419,14 @@ export const WebsiteIntegrationsCard: React.FC<WebsiteIntegrationsCardProps> = (
         <div className="divide-y divide-zinc-200 dark:divide-[#27272a] border border-zinc-200 dark:border-[#27272a] rounded-xl bg-zinc-50 dark:bg-[#09090b]">
           {businessWebsites.map((site) => {
             const endpoint = buildWebhookUrl(site.id);
+            const isGuideOpen = expandedGuideId === site.id;
+            const secretPlaceholder =
+              revealedSecret?.siteId === site.id
+                ? revealedSecret.secret
+                : '<YOUR_WEBHOOK_SECRET>';
+            const curlSnippet = buildCurlExample(endpoint, secretPlaceholder, site.name);
+            const jsonSnippet = buildSampleOrderJson(site.name);
+
             return (
               <div key={site.id} className="p-3.5 sm:p-4 space-y-2.5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -386,6 +457,23 @@ export const WebsiteIntegrationsCard: React.FC<WebsiteIntegrationsCardProps> = (
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() =>
+                        setExpandedGuideId((prev) => (prev === site.id ? null : site.id))
+                      }
+                    >
+                      <Code2 className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                      <span>Setup Guide</span>
+                      {isGuideOpen ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                    </Button>
+
                     <Button
                       type="button"
                       variant="secondary"
@@ -465,6 +553,79 @@ export const WebsiteIntegrationsCard: React.FC<WebsiteIntegrationsCardProps> = (
                     )}
                   </div>
                 </div>
+
+                {isGuideOpen && (
+                  <div className="mt-2 p-3.5 rounded-lg bg-white dark:bg-[#121214] border border-zinc-200 dark:border-[#27272a] space-y-3 text-xs">
+                    <div className="space-y-1 text-[11px] text-zinc-600 dark:text-zinc-300">
+                      <p className="font-semibold text-zinc-900 dark:text-zinc-100">
+                        Connect your store checkout to EkTally
+                      </p>
+                      <p>
+                        When a customer places an order on your website, have your website server (or checkout webhook forwarder) send an HTTP <code className="font-mono">POST</code> to the Endpoint URL above with header{' '}
+                        <code className="font-mono">x-website-secret</code> (keep the secret on your server, not in browser JavaScript).
+                        {revealedSecret?.siteId !== site.id && (
+                          <> Lost the secret? Click <strong>Rotate Key</strong> to generate a new one.</>
+                        )}
+                      </p>
+                      {site.platform === 'woocommerce' && (
+                        <p className="text-amber-700 dark:text-amber-300">
+                          WooCommerce note: EkTally natively parses WooCommerce order payloads (<code className="font-mono">billing</code> + <code className="font-mono">line_items</code>), and requires the <code className="font-mono">x-website-secret</code> (or <code className="font-mono">Authorization: Bearer</code>) header — add it via a lightweight WordPress <code className="font-mono">http_request_args</code> / <code className="font-mono">woocommerce_thankyou</code> hook or automation forwarder.
+                        </p>
+                      )}
+                      {site.platform === 'shopify' && (
+                        <p className="text-amber-700 dark:text-amber-300">
+                          Shopify note: EkTally parses Shopify order JSON (<code className="font-mono">line_items</code> + <code className="font-mono">shipping_address</code>) when forwarded with the <code className="font-mono">x-website-secret</code> or <code className="font-mono">Authorization: Bearer</code> header.
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                          Sample Order JSON Payload
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void copyText(jsonSnippet, `json-${site.id}`)}
+                          className="inline-flex items-center gap-1 text-[11px] text-emerald-700 dark:text-[#4ade80] hover:underline cursor-pointer"
+                        >
+                          {copiedId === `json-${site.id}` ? (
+                            <Check className="w-3 h-3" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          <span>{copiedId === `json-${site.id}` ? 'Copied JSON' : 'Copy JSON'}</span>
+                        </button>
+                      </div>
+                      <pre className="p-2.5 rounded-md bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] font-mono text-[11px] text-zinc-800 dark:text-zinc-200 overflow-x-auto">
+                        {jsonSnippet}
+                      </pre>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                          Test / Server POST Example (cURL)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void copyText(curlSnippet, `curl-${site.id}`)}
+                          className="inline-flex items-center gap-1 text-[11px] text-emerald-700 dark:text-[#4ade80] hover:underline cursor-pointer"
+                        >
+                          {copiedId === `curl-${site.id}` ? (
+                            <Check className="w-3 h-3" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          <span>{copiedId === `curl-${site.id}` ? 'Copied cURL' : 'Copy cURL'}</span>
+                        </button>
+                      </div>
+                      <pre className="p-2.5 rounded-md bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] font-mono text-[11px] text-zinc-800 dark:text-zinc-200 overflow-x-auto whitespace-pre-wrap break-all">
+                        {curlSnippet}
+                      </pre>
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })}

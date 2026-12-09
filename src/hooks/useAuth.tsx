@@ -189,6 +189,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ? 'ব্রাউজারে পপ-আপ ব্লক করা হয়েছে। অনুগ্রহ করে পপ-আপ অনুমতি দিন।'
           : 'Sign-in popup was blocked by your browser. Please allow popups and try again.';
       }
+      if (code === 'auth/unauthorized-domain') {
+        return language === 'bn'
+          ? 'এই ডোমেইনের জন্য Google সাইন-ইন অনুমোদিত নয়। অনুগ্রহ করে ইমেইল ও পাসওয়ার্ড দিয়ে Sign In অথবা Create Account ব্যবহার করুন।'
+          : 'Google sign-in is not authorized for this preview domain. Please use Email & Password Sign In or Create Account above, or authorize this domain in your Firebase Console.';
+      }
+      if (code === 'auth/operation-not-allowed') {
+        return t.authErrors.operationNotAllowed;
+      }
       if (code === 'auth/email-already-in-use') {
         return t.authErrors.emailInUse;
       }

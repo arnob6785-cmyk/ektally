@@ -1,4 +1,4 @@
-import {
+import type {
   ActivityLog,
   AppMode,
   BusinessExpenseCategory,
@@ -17,7 +17,7 @@ import {
   Product,
   ProductColorVariant,
   StockStatus,
-} from '../types';
+} from '../types/index.ts';
 
 export function cn(...classes: Array<string | false | null | undefined>): string {
   return classes.filter(Boolean).join(' ');
