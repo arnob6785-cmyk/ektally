@@ -31,7 +31,7 @@ function nextSerial(tableName: string): number {
   return next;
 }
 
-function cloneValue<T>(val: T): T {
+export function cloneValue<T>(val: T): T {
   if (val instanceof Date) return new Date(val.getTime()) as unknown as T;
   if (Array.isArray(val)) return val.map(cloneValue) as unknown as T;
   if (val && typeof val === 'object') {
@@ -44,7 +44,7 @@ function cloneValue<T>(val: T): T {
   return val;
 }
 
-function getSqlNameToJsKeyMap(table: Table): Map<string, string> {
+export function getSqlNameToJsKeyMap(table: Table): Map<string, string> {
   const map = new Map<string, string>();
   const cols = getTableColumns(table);
   for (const [jsKey, col] of Object.entries(cols)) {
@@ -54,7 +54,11 @@ function getSqlNameToJsKeyMap(table: Table): Map<string, string> {
   return map;
 }
 
-function applyColumnDefaults(table: Table, input: Row): Row {
+export function applyColumnDefaults(
+  table: Table,
+  input: Row,
+  allocSerial: (tableName: string) => number = nextSerial
+): Row {
   const tableName = getTableName(table);
   const cols = getTableColumns(table);
   const row: Row = {};
@@ -65,7 +69,7 @@ function applyColumnDefaults(table: Table, input: Row): Row {
       continue;
     }
     if (col.primary && col.dataType === 'number' && col.hasDefault) {
-      row[jsKey] = nextSerial(tableName);
+      row[jsKey] = allocSerial(tableName);
       continue;
     }
     if (col.hasDefault) {
@@ -81,7 +85,7 @@ function applyColumnDefaults(table: Table, input: Row): Row {
   return row;
 }
 
-function extractEqConditions(expr: unknown, sqlToJs: Map<string, string>): Array<{ jsKey: string; value: unknown }> {
+export function extractEqConditions(expr: unknown, sqlToJs: Map<string, string>): Array<{ jsKey: string; value: unknown }> {
   if (!expr || !is(expr, SQL)) return [];
   const chunks = (expr as { queryChunks?: unknown[] }).queryChunks || [];
   const nested: Array<{ jsKey: string; value: unknown }> = [];
@@ -113,14 +117,14 @@ function extractEqConditions(expr: unknown, sqlToJs: Map<string, string>): Array
   return nested;
 }
 
-function matchesWhere(row: Row, expr: unknown, sqlToJs: Map<string, string>): boolean {
+export function matchesWhere(row: Row, expr: unknown, sqlToJs: Map<string, string>): boolean {
   if (!expr) return true;
   const conds = extractEqConditions(expr, sqlToJs);
   if (conds.length === 0) return true;
   return conds.every(({ jsKey, value }) => row[jsKey] === value);
 }
 
-function extractOrderBy(orderExprs: unknown[], sqlToJs: Map<string, string>): Array<{ jsKey: string; desc: boolean }> {
+export function extractOrderBy(orderExprs: unknown[], sqlToJs: Map<string, string>): Array<{ jsKey: string; desc: boolean }> {
   const rules: Array<{ jsKey: string; desc: boolean }> = [];
   for (const expr of orderExprs) {
     if (!expr || !is(expr, SQL)) continue;
@@ -145,7 +149,7 @@ function extractOrderBy(orderExprs: unknown[], sqlToJs: Map<string, string>): Ar
   return rules;
 }
 
-function compareValues(a: unknown, b: unknown): number {
+export function compareValues(a: unknown, b: unknown): number {
   const va = a instanceof Date ? a.getTime() : a;
   const vb = b instanceof Date ? b.getTime() : b;
   if (va === vb) return 0;
@@ -155,7 +159,7 @@ function compareValues(a: unknown, b: unknown): number {
   return String(va).localeCompare(String(vb));
 }
 
-function applyPatch(row: Row, patch: Row): void {
+export function applyPatch(row: Row, patch: Row): void {
   for (const [k, v] of Object.entries(patch)) {
     if (v === undefined) continue;
     if (is(v, SQL)) {
@@ -170,7 +174,7 @@ function applyPatch(row: Row, patch: Row): void {
   }
 }
 
-function getConflictKeys(table: Table, target: unknown): string[] {
+export function getConflictKeys(table: Table, target: unknown): string[] {
   const cols = getTableColumns(table);
   const sqlToJs = getSqlNameToJsKeyMap(table);
   if (target) {

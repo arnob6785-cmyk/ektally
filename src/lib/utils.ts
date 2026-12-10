@@ -1043,7 +1043,13 @@ export function getCustomerPaidProductRevenue(
   const totals = getCustomerOrderTotals(customer);
 
   if (normalizedStatus === 'unpaid_return' || normalizedStatus === 'no_call') {
-    return -totals.deliveryCharge;
+    return totals.deliveryCharge > 0 ? -totals.deliveryCharge : 0;
+  }
+  if (normalizedStatus === 'paid_return') {
+    const payment = resolveCustomerPayment(customer);
+    const netAfterDelivery =
+      Math.round((payment.paidAmount - totals.deliveryCharge) * 100) / 100;
+    return Math.abs(netAfterDelivery) <= 0.001 ? 0 : netAfterDelivery;
   }
   if (isCustomerReturnedStatus(normalizedStatus)) {
     return 0;
@@ -1158,6 +1164,25 @@ export function resolveCustomerPayment(
     Math.max(0, Math.round((Number(customer.totalSpent) || 0) * 100) / 100) +
     (totals.productSubtotal > 0 ? 0 : totals.deliveryCharge);
   const baseTotal = currentOrderTotal > 0 ? currentOrderTotal : spentWithDeliveryFallback;
+
+  if (normalizedStatus === 'paid_return') {
+    const hasExplicitPaid =
+      customer.paidAmount !== undefined && !Number.isNaN(Number(customer.paidAmount));
+    const paidAmount = hasExplicitPaid
+      ? Math.max(0, Math.round(Number(customer.paidAmount) * 100) / 100)
+      : 0;
+    const dueAmount = Math.max(
+      0,
+      Math.round((totals.deliveryCharge - paidAmount) * 100) / 100
+    );
+    return {
+      billTotal: totals.deliveryCharge,
+      paidAmount,
+      dueAmount,
+      isFullPaid: false,
+      hasDue: dueAmount > 0.001,
+    };
+  }
 
   if (isCustomerReturnedStatus(normalizedStatus)) {
     return {

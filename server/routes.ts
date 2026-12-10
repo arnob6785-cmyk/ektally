@@ -323,6 +323,13 @@ function resolveCustomerPaymentServer(customer: Record<string, unknown>) {
   const baseTotal = currentOrderTotal > 0 ? currentOrderTotal : spentFallback;
 
   const orderStatus = normalizeOrderStatusServer(customer.orderStatus);
+  if (orderStatus === 'paid_return') {
+    const hasExplicitPaid =
+      customer.paidAmount !== undefined && !Number.isNaN(Number(customer.paidAmount));
+    const paidAmount = hasExplicitPaid ? clampMoney(customer.paidAmount) : 0;
+    const dueAmount = Math.max(0, Math.round((deliveryCharge - paidAmount) * 100) / 100);
+    return { billTotal: deliveryCharge, paidAmount, dueAmount };
+  }
   if (RETURN_STATUS_SET.has(orderStatus)) {
     return { billTotal: baseTotal, paidAmount: 0, dueAmount: 0 };
   }
@@ -1873,7 +1880,9 @@ export function createApiRouter(): express.Router {
       const referenceTotal =
         resolvedAmountToCollect > 0 ? resolvedAmountToCollect : nextSpent;
 
-      if (isReturned) {
+      if (canonicalStatus === 'paid_return') {
+        dueAmount = Math.max(0, Math.round((deliveryCharge - paidAmount) * 100) / 100);
+      } else if (isReturned) {
         paidAmount = 0;
         dueAmount = 0;
       } else if (
@@ -2183,7 +2192,9 @@ export function createApiRouter(): express.Router {
 
         let paidAmount = row.paidAmount !== undefined ? clampMoney(row.paidAmount) : 0;
         let dueAmount = row.dueAmount !== undefined ? clampMoney(row.dueAmount) : 0;
-        if (isReturned) {
+        if (canonicalStatus === 'paid_return') {
+          dueAmount = Math.max(0, Math.round((deliveryCharge - paidAmount) * 100) / 100);
+        } else if (isReturned) {
           paidAmount = 0;
           dueAmount = 0;
         } else if (canonicalStatus === 'paid_delivered') {
@@ -2344,6 +2355,10 @@ export function createApiRouter(): express.Router {
           nextPaid = currentPayment.billTotal;
           nextDue = 0;
         }
+      } else if (canonicalStatus === 'paid_return') {
+        const targetDelivery = Math.max(0, Number(target.deliveryCharge) || 0);
+        nextPaid = wasFullPaid ? targetDelivery : currentPayment.paidAmount;
+        nextDue = Math.max(0, Math.round((targetDelivery - nextPaid) * 100) / 100);
       } else if (RETURN_STATUS_SET.has(canonicalStatus)) {
         nextPaid = 0;
         nextDue = 0;
@@ -2544,14 +2559,24 @@ export function createApiRouter(): express.Router {
         return;
       }
 
+      const targetStatus = normalizeOrderStatusServer(target.orderStatus);
       const currentPayment = resolveCustomerPaymentServer(target as unknown as Record<string, unknown>);
       const clampedPaid = clampMoney(parsed.data.nextPaidAmount);
-      const billTotal = Math.max(currentPayment.billTotal, clampedPaid);
+      const targetDelivery = Math.max(0, Number(target.deliveryCharge) || 0);
+      const billTotal =
+        targetStatus === 'paid_return'
+          ? targetDelivery
+          : Math.max(currentPayment.billTotal, clampedPaid);
       const resolvedDue =
         parsed.data.nextDueAmount !== undefined
           ? clampMoney(parsed.data.nextDueAmount)
           : Math.max(0, Math.round((billTotal - clampedPaid) * 100) / 100);
-      const nextStatus = resolvedDue <= 0.001 ? 'paid_delivered' : 'due';
+      const nextStatus =
+        targetStatus === 'paid_return'
+          ? 'paid_return'
+          : resolvedDue <= 0.001
+          ? 'paid_delivered'
+          : 'due';
 
       const nextCustomers = await updateCustomerFieldsInDb(authed.uid, customerId, {
         paidAmount: clampedPaid,

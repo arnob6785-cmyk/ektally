@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type express from 'express';
-import { adminAuth } from '../src/lib/firebase-admin.ts';
+import { verifyFirebaseIdToken } from '../src/lib/firebase-admin.ts';
 import { getOrCreateUser, getUserByUidInDb, normalizeAuthEmail } from '../src/db/users.ts';
 
 export interface AuthenticatedUser {
@@ -31,7 +33,24 @@ function getSessionSigningSecret(): string {
   const envSecret = (process.env.AUTH_SESSION_SECRET || process.env.SESSION_SECRET || '').trim();
   if (envSecret.length >= 16) return envSecret;
   if (!global._ektallySessionSecret) {
-    global._ektallySessionSecret = crypto.randomBytes(32).toString('hex');
+    const rawDataDir = (process.env.DATA_DIR || '').trim();
+    const dataDir = rawDataDir ? path.resolve(rawDataDir) : path.resolve(process.cwd(), 'data');
+    const secretFile = path.join(dataDir, '.session_secret');
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      if (fs.existsSync(secretFile)) {
+        const stored = fs.readFileSync(secretFile, 'utf8').trim();
+        if (stored.length >= 32) {
+          global._ektallySessionSecret = stored;
+          return stored;
+        }
+      }
+      const generated = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(secretFile, generated, { encoding: 'utf8', mode: 0o600 });
+      global._ektallySessionSecret = generated;
+    } catch {
+      global._ektallySessionSecret = crypto.randomBytes(32).toString('hex');
+    }
   }
   return global._ektallySessionSecret;
 }
@@ -391,7 +410,9 @@ export async function resolveAuthUserFromRequest(
     };
   }
 
-  const decoded = await adminAuth.verifyIdToken(token);
+  const decoded = await verifyFirebaseIdToken(token);
+  if (!decoded) return null;
+
   const email = normalizeAuthEmail(decoded.email || `${decoded.uid}@firebase.local`);
   const adminFlag = isAdminEmail(email);
 

@@ -2,6 +2,7 @@ import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from './schema.ts';
 import { createInMemoryDb } from './mockDb.ts';
+import { createSqliteDb } from './sqliteDb.ts';
 
 declare global {
   var _postgresPool: Pool | undefined;
@@ -41,18 +42,38 @@ export const createPool = () => {
   return global._postgresPool;
 };
 
+export type StorageBackend = 'postgres' | 'sqlite' | 'memory';
+
+let storageBackend: StorageBackend = 'memory';
+let sqliteDbPath: string | null = null;
 let db: NodePgDatabase<typeof schema>;
+
+function initLocalFallbackDb(): NodePgDatabase<typeof schema> {
+  try {
+    const sqliteRes = createSqliteDb();
+    storageBackend = 'sqlite';
+    sqliteDbPath = sqliteRes.dbPath;
+    console.info(`[EkTally DB] Using persistent SQLite database at ${sqliteRes.dbPath}`);
+    return sqliteRes.db as unknown as NodePgDatabase<typeof schema>;
+  } catch (sqliteErr) {
+    console.warn('[EkTally DB] SQLite initialization failed — falling back to in-memory database:', sqliteErr);
+    storageBackend = 'memory';
+    return createInMemoryDb() as unknown as NodePgDatabase<typeof schema>;
+  }
+}
 
 if (isDatabaseConfigured) {
   try {
     const pool = createPool();
     db = drizzle(pool, { schema });
+    storageBackend = 'postgres';
+    console.info('[EkTally DB] Connected to PostgreSQL database.');
   } catch (err) {
-    console.warn('[AI Studio] PostgreSQL initialization failed — using in-memory mock:', err);
-    db = createInMemoryDb() as unknown as NodePgDatabase<typeof schema>;
+    console.warn('[EkTally DB] PostgreSQL initialization failed — switching to local storage:', err);
+    db = initLocalFallbackDb();
   }
 } else {
-  db = createInMemoryDb() as unknown as NodePgDatabase<typeof schema>;
+  db = initLocalFallbackDb();
 }
 
-export { db };
+export { db, storageBackend, sqliteDbPath };

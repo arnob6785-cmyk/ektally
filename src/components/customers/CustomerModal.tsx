@@ -301,12 +301,20 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
   const syncPaymentForOrderTotal = (
     nextTotal: number,
     nextStatus: CustomerOrderStatus,
-    currentPaidStr: string
+    currentPaidStr: string,
+    nextDelivery = numericDeliveryCharge
   ) => {
     const bill = nextTotal > 0 ? nextTotal : Math.max(0, editingCustomer?.totalSpent || 0);
     if (isCustomerPaidStatus(nextStatus)) {
       setPaidAmount(bill > 0 ? String(bill) : '0');
       setDueAmount('0');
+      return;
+    }
+    if (nextStatus === 'paid_return') {
+      const parsedPaid = Math.max(0, Math.round((Number(currentPaidStr) || 0) * 100) / 100);
+      const nextDue = Math.max(0, Math.round((nextDelivery - parsedPaid) * 100) / 100);
+      setPaidAmount(String(parsedPaid));
+      setDueAmount(String(nextDue));
       return;
     }
     if (isCustomerReturnedStatus(nextStatus)) {
@@ -425,9 +433,9 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
     if (computedProductSubtotal > 0) {
       const nextTotal = Math.round((computedProductSubtotal + nextDelivery) * 100) / 100;
       setAmountToCollectInput(nextTotal > 0 ? String(nextTotal) : '');
-      syncPaymentForOrderTotal(nextTotal, orderStatus, paidAmount);
-    } else if (numericAmountToCollect > 0) {
-      syncPaymentForOrderTotal(numericAmountToCollect, orderStatus, paidAmount);
+      syncPaymentForOrderTotal(nextTotal, orderStatus, paidAmount, nextDelivery);
+    } else if (numericAmountToCollect > 0 || orderStatus === 'paid_return') {
+      syncPaymentForOrderTotal(numericAmountToCollect, orderStatus, paidAmount, nextDelivery);
     }
   };
 
@@ -474,6 +482,13 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
     if (isCustomerPaidStatus(nextStatus)) {
       setPaidAmount(effectiveBillTotal > 0 ? String(effectiveBillTotal) : '0');
       setDueAmount('0');
+    } else if (nextStatus === 'paid_return') {
+      const nextPaid = wasFullPaid
+        ? numericDeliveryCharge
+        : Math.round(currentPaidNum * 100) / 100;
+      const nextDue = Math.max(0, Math.round((numericDeliveryCharge - nextPaid) * 100) / 100);
+      setPaidAmount(String(nextPaid));
+      setDueAmount(String(nextDue));
     } else if (isCustomerReturnedStatus(nextStatus)) {
       setPaidAmount('0');
       setDueAmount('0');
@@ -510,6 +525,18 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
 
   const handlePaidAmountChange = (val: string) => {
     setPaidAmount(val);
+    if (orderStatus === 'paid_return') {
+      if (val.trim() === '') {
+        setDueAmount(numericDeliveryCharge > 0 ? String(numericDeliveryCharge) : '0');
+        return;
+      }
+      const parsedPaid = Number(val);
+      if (Number.isNaN(parsedPaid) || parsedPaid < 0) return;
+      const roundedPaid = Math.round(parsedPaid * 100) / 100;
+      const nextDue = Math.max(0, Math.round((numericDeliveryCharge - roundedPaid) * 100) / 100);
+      setDueAmount(String(nextDue));
+      return;
+    }
     if (val.trim() === '') {
       if (effectiveBillTotal > 0) {
         setDueAmount(String(effectiveBillTotal));
@@ -531,6 +558,18 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
 
   const handleDueAmountChange = (val: string) => {
     setDueAmount(val);
+    if (orderStatus === 'paid_return') {
+      if (val.trim() === '') {
+        setPaidAmount(numericDeliveryCharge > 0 ? String(numericDeliveryCharge) : '0');
+        return;
+      }
+      const parsedDue = Number(val);
+      if (Number.isNaN(parsedDue) || parsedDue < 0) return;
+      const clampedDue = Math.min(numericDeliveryCharge, Math.round(parsedDue * 100) / 100);
+      const nextPaid = Math.max(0, Math.round((numericDeliveryCharge - clampedDue) * 100) / 100);
+      setPaidAmount(String(nextPaid));
+      return;
+    }
     if (val.trim() === '') {
       if (effectiveBillTotal > 0) {
         setPaidAmount(String(effectiveBillTotal));
@@ -671,11 +710,15 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
 
       if (sendToPathao && onSavedAndSendPathao) {
         const normalizedSavedStatus = normalizeCustomerOrderStatus(parsed.data.orderStatus);
+        const paidReturnNetAfterDelivery =
+          Math.round((Math.max(0, parsed.data.paidAmount) - Math.max(0, parsed.data.deliveryCharge)) * 100) / 100;
         const orderProductRevenue =
           normalizedSavedStatus === 'unpaid_return' || normalizedSavedStatus === 'no_call'
             ? -Math.max(0, parsed.data.deliveryCharge)
             : normalizedSavedStatus === 'paid_return'
-            ? 0
+            ? Math.abs(paidReturnNetAfterDelivery) <= 0.001
+              ? 0
+              : paidReturnNetAfterDelivery
             : resolvedProductNet;
         const customerSnapshot: Customer = {
           id: savedId,
@@ -735,6 +778,10 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
 
   const previewPaid = Math.max(0, Number(paidAmount) || 0);
   const previewDue = Math.max(0, Number(dueAmount) || 0);
+  const previewPaidReturnNet =
+    orderStatus === 'paid_return'
+      ? Math.round((previewPaid - numericDeliveryCharge) * 100) / 100
+      : 0;
   const isFullPaidSelected =
     !isCustomerReturnedStatus(orderStatus) &&
     isCustomerPaidStatus(orderStatus) &&
@@ -1272,8 +1319,9 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                     </div>
                     <span
                       className={`font-mono tabular-nums font-bold text-sm ${
-                        (orderStatus === 'unpaid_return' || orderStatus === 'no_call') &&
-                        numericDeliveryCharge > 0
+                        ((orderStatus === 'unpaid_return' || orderStatus === 'no_call') &&
+                          numericDeliveryCharge > 0) ||
+                        (orderStatus === 'paid_return' && previewPaidReturnNet < -0.001)
                           ? 'text-red-600 dark:text-red-400'
                           : 'text-emerald-700 dark:text-[#4ade80]'
                       }`}
@@ -1283,7 +1331,11 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                           ? `-${formatMoney(numericDeliveryCharge, 'BDT')} (Return Delivery Deduction)`
                           : '৳0 (Returned/Fraud)'
                         : orderStatus === 'paid_return'
-                        ? '৳0 (Paid Return)'
+                        ? previewPaidReturnNet < -0.001
+                          ? `-${formatMoney(Math.abs(previewPaidReturnNet), 'BDT')} (Paid Return Due Deduction)`
+                          : previewPaidReturnNet > 0.001
+                          ? `+${formatMoney(previewPaidReturnNet, 'BDT')} (Paid Return Surplus)`
+                          : '৳0 (Paid Return)'
                         : formatMoney(effectiveProductRevenue, 'BDT')}
                     </span>
                   </div>
@@ -1298,13 +1350,22 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                     <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
                       {t.customers.paymentDetailsTitle}
                     </span>
-                    {effectiveBillTotal > 0 && (
+                    {orderStatus === 'paid_return' ? (
                       <span className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
-                        {t.customers.orderTotalLabel}:{' '}
+                        {t.customers.deliveryChargeShort}:{' '}
                         <strong className="text-zinc-900 dark:text-zinc-100">
-                          {formatMoney(effectiveBillTotal, 'BDT')}
+                          {formatMoney(numericDeliveryCharge, 'BDT')}
                         </strong>
                       </span>
+                    ) : (
+                      effectiveBillTotal > 0 && (
+                        <span className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                          {t.customers.orderTotalLabel}:{' '}
+                          <strong className="text-zinc-900 dark:text-zinc-100">
+                            {formatMoney(effectiveBillTotal, 'BDT')}
+                          </strong>
+                        </span>
+                      )
                     )}
                   </div>
 

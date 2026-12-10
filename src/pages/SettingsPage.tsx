@@ -23,11 +23,13 @@ import {
   useProducts,
   useSettings,
 } from '../hooks/useBusinessData';
+import { apiFetch } from '../lib/api/client';
 import { dbService } from '../lib/api/db';
 import {
   exportExpensesCsv,
   exportPersonalLoansCsv,
   exportProductsCsv,
+  getTodayDhakaDate,
   resolveExpenseMode,
 } from '../lib/utils';
 import { settingsSchema } from '../lib/validators/schemas';
@@ -80,6 +82,7 @@ export const SettingsPage: React.FC = () => {
   const [editingBizId, setEditingBizId] = useState<string | null>(null);
   const [editingBizName, setEditingBizName] = useState('');
   const [confirmDeleteBizId, setConfirmDeleteBizId] = useState<string | null>(null);
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
 
   const [businessName, setBusinessName] = useState(
     settings?.businessName || 'EkTally'
@@ -649,6 +652,42 @@ export const SettingsPage: React.FC = () => {
                     {t.settings.personalLoansCsv}
                   </Button>
                 )}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  className="w-full sm:w-auto min-h-[40px] sm:min-h-0"
+                  disabled={downloadingBackup}
+                  onClick={async () => {
+                    setDownloadingBackup(true);
+                    try {
+                      const res = await apiFetch<{ workspace: unknown }>('/api/workspace/all', {
+                        method: 'GET',
+                      });
+                      const payload = {
+                        exportedAt: new Date().toISOString(),
+                        app: 'EkTally',
+                        workspace: res.workspace,
+                      };
+                      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+                        type: 'application/json;charset=utf-8',
+                      });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `ektally-full-backup-${getTodayDhakaDate()}.json`;
+                      document.body.appendChild(a);
+                      a.click();
+                      document.body.removeChild(a);
+                      URL.revokeObjectURL(url);
+                    } finally {
+                      setDownloadingBackup(false);
+                    }
+                  }}
+                >
+                  <Download className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                  {downloadingBackup ? 'Preparing Backup...' : 'Full Backup (JSON)'}
+                </Button>
               </div>
             </div>
           </div>

@@ -84,10 +84,11 @@ cp .env.example .env
 ```
 
 Key variables:
-- `PORT` — Server port (defaults to `3000`)
+- `PORT` — Server port (defaults to `3000`; automatically supports cPanel Passenger socket pipes)
 - `NODE_ENV` — Set to `production` when deploying
+- `DATA_DIR` — Directory where the persistent SQLite database (`ektally.sqlite`) and fallback session secret are stored when PostgreSQL is not configured (defaults to `./data`; on cPanel, point to a dedicated folder outside the app root such as `/home/<user>/ektally_data`)
 - `AUTH_SESSION_SECRET` — Strong random string (16+ chars) so login sessions stay valid across server restarts
-- `DATABASE_URL` (or `SQL_HOST`, `SQL_USER`, `SQL_PASSWORD`, `SQL_DB_NAME`) — PostgreSQL connection settings
+- `DATABASE_URL` (or `SQL_HOST`, `SQL_USER`, `SQL_PASSWORD`, `SQL_DB_NAME`) — Optional PostgreSQL connection settings (if omitted, EkTally automatically persists all data in SQLite inside `DATA_DIR`)
 - `ADMIN_EMAILS` — Comma-separated list of admin email addresses
 - `PATHAO_*`, `BD_COURIER_*` — Optional default courier / phone-check credentials (users can also configure per-account integrations in **Settings**)
 - `FIREBASE_API_KEY` + `firebase-applet-config.json` — Optional, only needed if enabling Google Sign-In
@@ -109,8 +110,20 @@ npx tsx --test src/lib/businessCalc.test.ts
 # Build frontend production bundle (outputs to dist/)
 npm run build
 
-# Start production server
+# Start production server (Node 22.18+ runs server.ts directly)
 NODE_ENV=production npm start
 ```
+
+### Direct cPanel Deployment (Node.js 22+)
+
+1. Upload the project archive into a folder outside `public_html` (e.g., `/home/<user>/ektally_app`) and extract it.
+2. In cPanel **Setup Node.js App → Create Application**:
+   - **Node.js version**: `22.23.5` (or `22.18+`)
+   - **Application mode**: `Production`
+   - **Application root**: `ektally_app`
+   - **Application URL**: your domain or subdomain
+   - **Application startup file**: `server.ts`
+3. Add environment variables: `NODE_ENV=production`, `DATA_DIR=/home/<user>/ektally_data`, `AUTH_SESSION_SECRET=<random-32-char-secret>`, and optionally `ADMIN_EMAILS=<your-email>` (plus `DATABASE_URL` if using PostgreSQL).
+4. Click **Run NPM Install**, then **Run JS Script** → `build`, then **Restart**.
 
 > **Note on Google Sign-In (`Continue with Google`)**: If you host EkTally on a new domain, update `firebase-applet-config.json` with your own Firebase web app config and add your hosted domain under **Firebase Console → Authentication → Settings → Authorized domains**. Email & password authentication works out of the box without Firebase.

@@ -36,6 +36,54 @@ const isProduction =
   process.env.NODE_ENV === 'production' ||
   path.basename(__filename) === 'server.js' ||
   (!isDevLifecycle && hasBuiltDist);
+
+function resolveDistStatus(): {
+  distDir: string;
+  hasIndex: boolean;
+  isUnbuiltIndex: boolean;
+  hasAssets: boolean;
+} {
+  const candidateDirs = [
+    path.resolve(__dirname, 'dist'),
+    path.resolve(process.cwd(), 'dist'),
+    path.resolve(__dirname, 'dist', 'dist'),
+    path.resolve(process.cwd(), 'dist', 'dist'),
+    path.resolve(__dirname, '..', 'dist'),
+    path.resolve(process.cwd(), '..', 'dist'),
+  ];
+
+  const inspectDir = (dir: string) => {
+    const indexFile = path.join(dir, 'index.html');
+    const assetsDir = path.join(dir, 'assets');
+    const hasIndex = fs.existsSync(indexFile);
+    let isUnbuiltIndex = false;
+    if (hasIndex) {
+      try {
+        const html = fs.readFileSync(indexFile, 'utf8');
+        isUnbuiltIndex = html.includes('/src/main.tsx');
+      } catch {
+        isUnbuiltIndex = false;
+      }
+    }
+    let hasAssets = false;
+    if (fs.existsSync(assetsDir)) {
+      try {
+        hasAssets = fs.readdirSync(assetsDir).some((f) => f.endsWith('.js'));
+      } catch {
+        hasAssets = false;
+      }
+    }
+    return { distDir: dir, hasIndex, isUnbuiltIndex, hasAssets };
+  };
+
+  const inspected = candidateDirs.map(inspectDir);
+  return (
+    inspected.find((s) => s.hasIndex && !s.isUnbuiltIndex && s.hasAssets) ||
+    inspected.find((s) => s.hasIndex) ||
+    inspected[0]
+  );
+}
+
 const DEFAULT_PATHAO_BASE_URL = (
   process.env.PATHAO_BASE_URL || 'https://api-hermes.pathao.com'
 ).replace(/\/+$/, '');
@@ -494,9 +542,13 @@ async function startServer() {
   app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => {
+    const dist = resolveDistStatus();
     res.json({
       ok: true,
       uptime: Math.round(process.uptime()),
+      mode: isProduction ? 'production' : 'development',
+      hasDist: dist.hasIndex && !dist.isUnbuiltIndex,
+      hasAssets: dist.hasAssets,
     });
   });
 
@@ -1564,8 +1616,10 @@ async function startServer() {
   const server = http.createServer(app);
 
   if (isProduction) {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distStatus = resolveDistStatus();
+    const distDir = distStatus.distDir;
     const assetsDir = path.join(distDir, 'assets');
+
     if (fs.existsSync(assetsDir)) {
       app.use(
         '/assets',
@@ -1574,10 +1628,13 @@ async function startServer() {
           immutable: true,
         })
       );
-      app.use('/assets', (_req, res) => {
-        res.status(404).end();
-      });
     }
+    app.use('/assets', (_req, res) => {
+      res.status(404).end();
+    });
+    app.use('/src', (_req, res) => {
+      res.status(404).end();
+    });
 
     app.use(
       express.static(distDir, {
@@ -1604,13 +1661,26 @@ async function startServer() {
       })
     );
 
-    app.get('*', (_req, res) => {
-      const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
+    app.get('*', (req, res) => {
+      if (/\.(?:js|mjs|css|map|png|jpg|jpeg|svg|ico|webp|woff2?|json|webmanifest)$/i.test(req.path)) {
+        res.status(404).end();
+        return;
+      }
+
+      const currentDist = resolveDistStatus();
+      const indexFile = path.join(currentDist.distDir, 'index.html');
+      if (currentDist.hasIndex && !currentDist.isUnbuiltIndex && currentDist.hasAssets) {
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.sendFile(indexFile);
       } else {
-        res.status(404).send('Build output not found. Run npm run build first.');
+        const reason = !currentDist.hasIndex
+          ? 'The <code>dist/index.html</code> file was not found in your application root.'
+          : currentDist.isUnbuiltIndex
+          ? 'The <code>dist/index.html</code> file is the unbuilt source template (references <code>/src/main.tsx</code>) instead of the compiled Vite build.'
+          : 'The <code>dist/assets</code> folder (JS &amp; CSS bundles) is missing or empty inside <code>dist/</code>.';
+        res.status(200).send(
+          `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EkTally Setup</title><style>body{font-family:system-ui,sans-serif;background:#09090b;color:#f4f4f5;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}main{max-width:520px;background:#18181b;border:1px solid #27272a;border-radius:12px;padding:24px}h2{margin:0 0 12px;color:#4ade80}p{line-height:1.6;color:#d4d4d8;font-size:14px}code{background:#09090b;padding:2px 6px;border-radius:4px;color:#86efac}</style></head><body><main><h2>EkTally Server is Running</h2><p>${reason}</p><p>Compress the built <code>dist</code> folder into <code>dist.zip</code>, upload it into your cPanel application root, extract it so <code>dist/index.html</code> and <code>dist/assets/</code> exist, and restart the Node.js app.</p></main></body></html>`
+        );
       }
     });
   } else {

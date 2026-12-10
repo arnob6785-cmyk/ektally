@@ -15,6 +15,7 @@ import {
   buildCustomerOrdersCsvExportData,
   buildExpensesCsvExportData,
   getCustomerPaidProductRevenue,
+  resolveCustomerPayment,
 } from './utils';
 
 function makeCustomer(overrides: Partial<Customer>): Customer {
@@ -135,16 +136,74 @@ function serializeCsvMatrix(headers: string[], rows: Array<Array<string | number
   return [headers.map(esc).join(','), ...rows.map((r) => r.map(esc).join(','))].join('\n');
 }
 
-test('unpaid_return and no_call return negative delivery charge for collected revenue, whereas paid_return returns 0', () => {
+test('unpaid_return, no_call, and paid_return deduct remaining due or add surplus above delivery charge', () => {
   const unpaidReturn = makeCustomer({ orderStatus: 'unpaid_return', deliveryCharge: 70, paidAmount: 0 });
   const noCallFraud = makeCustomer({ orderStatus: 'no_call', deliveryCharge: 120, paidAmount: 0 });
-  const paidReturn = makeCustomer({ orderStatus: 'paid_return', deliveryCharge: 70, paidAmount: 0 });
+  const paidReturnZeroPaid = makeCustomer({ orderStatus: 'paid_return', deliveryCharge: 120, paidAmount: 0 });
+  const paidReturnPartialPaid = makeCustomer({ orderStatus: 'paid_return', deliveryCharge: 60, paidAmount: 40 });
+  const paidReturnFullDelivery = makeCustomer({ orderStatus: 'paid_return', deliveryCharge: 120, paidAmount: 120 });
+  const paidReturnSurplus = makeCustomer({ orderStatus: 'paid_return', deliveryCharge: 60, paidAmount: 80 });
   const paidDelivered = makeCustomer({ orderStatus: 'paid_delivered', deliveryCharge: 70, paidAmount: 1070 });
 
   assert.equal(getCustomerPaidProductRevenue(unpaidReturn), -70);
   assert.equal(getCustomerPaidProductRevenue(noCallFraud), -120);
-  assert.equal(getCustomerPaidProductRevenue(paidReturn), 0);
+  assert.equal(getCustomerPaidProductRevenue(paidReturnZeroPaid), -120);
+  assert.equal(getCustomerPaidProductRevenue(paidReturnPartialPaid), -20);
+  assert.equal(getCustomerPaidProductRevenue(paidReturnFullDelivery), 0);
+  assert.equal(getCustomerPaidProductRevenue(paidReturnSurplus), 20);
   assert.equal(getCustomerPaidProductRevenue(paidDelivered), 1000);
+
+  assert.deepEqual(resolveCustomerPayment(paidReturnPartialPaid), {
+    billTotal: 60,
+    paidAmount: 40,
+    dueAmount: 20,
+    isFullPaid: false,
+    hasDue: true,
+  });
+  assert.deepEqual(resolveCustomerPayment(paidReturnSurplus), {
+    billTotal: 60,
+    paidAmount: 80,
+    dueAmount: 0,
+    isFullPaid: false,
+    hasDue: false,
+  });
+});
+
+test('simulators deduct paid_return delivery due and add paid_return surplus above delivery charge', () => {
+  const targetProduct = {
+    id: 'p1',
+    name: 'Cotton Panjabi',
+    sku: 'SKU-P1',
+    purchaseCost: 600,
+    sellingPrice: 1000,
+  };
+  const customers = [
+    makeCustomer({ id: 'c1', orderStatus: 'paid_delivered', deliveryCharge: 70, paidAmount: 1070 }),
+    makeCustomer({ id: 'c2', orderStatus: 'paid_return', deliveryCharge: 60, paidAmount: 40 }),
+    makeCustomer({ id: 'c3', orderStatus: 'paid_return', deliveryCharge: 60, paidAmount: 80 }),
+  ];
+
+  const sim = calculateBusinessSimulation({
+    customers,
+    expenses: [],
+    partners: [],
+    incomeSource: 'revenue_only',
+    deliveryMode: 'exclude',
+  });
+  // 1000 - 20 + 20 = 1000; loss from c2 = 20
+  assert.equal(sim.returnDeliveryLoss, 20);
+  assert.equal(sim.productRevenueNet, 1000);
+
+  const ledger = calculateSingleItemLedgerSimulation({
+    product: targetProduct,
+    customers,
+    expenses: [],
+    deliveryMode: 'exclude',
+    includeProductPurchaseCogs: false,
+  });
+  assert.equal(ledger.returnedOrderCount, 2);
+  assert.equal(ledger.returnDeliveryLoss, 20);
+  assert.equal(ledger.productRevenueNet, 1000);
 });
 
 test('partner paid/due resolution and automatic equity shares based on paid capital', () => {

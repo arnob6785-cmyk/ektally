@@ -246,6 +246,10 @@ export function calculateBusinessSimulation(
     if (normStatus === 'unpaid_return' || normStatus === 'no_call') {
       returnDeliveryLoss += totals.deliveryCharge;
       productRevenueNet += paidNet; // paidNet is -totals.deliveryCharge
+    } else if (normStatus === 'paid_return') {
+      const loss = Math.max(0, round2(-paidNet));
+      returnDeliveryLoss += loss;
+      productRevenueNet += paidNet; // -loss when delivery fee still has due, or 0
     } else if (!isCustomerReturnedStatus(normStatus)) {
       const safePaidNet = Math.max(0, paidNet);
       productRevenueNet += safePaidNet;
@@ -663,9 +667,31 @@ export function calculateSingleItemLedgerSimulation(
         matchedQty,
         variantSummary,
         itemOrderValue,
-        itemPaidRevenue: round2(-allocatedDelivery),
+        itemPaidRevenue: allocatedDelivery > 0 ? round2(-allocatedDelivery) : 0,
         allocatedDelivery,
         returnDeliveryLoss: allocatedDelivery,
+        isPaidCompleted: false,
+        isReturned: true,
+      });
+    } else if (normStatus === 'paid_return') {
+      const allocatedPaidNet = round2(paidNet * shareRatio);
+      const allocatedPaidReturnLoss = Math.max(0, round2(-allocatedPaidNet));
+      returnedOrderCount += 1;
+      unitsReturned += matchedQty;
+      returnDeliveryLoss += allocatedPaidReturnLoss;
+      productRevenueNet += allocatedPaidNet;
+      matchedOrderRows.push({
+        customerId: c.id,
+        serialNumber: c.serialNumber && c.serialNumber > 0 ? c.serialNumber : idx + 1,
+        customerName: c.name,
+        orderDate: c.orderDate || c.lastOrderDate || '',
+        orderStatus: normStatus,
+        matchedQty,
+        variantSummary,
+        itemOrderValue,
+        itemPaidRevenue: Math.abs(allocatedPaidNet) <= 0.001 ? 0 : allocatedPaidNet,
+        allocatedDelivery,
+        returnDeliveryLoss: allocatedPaidReturnLoss,
         isPaidCompleted: false,
         isReturned: true,
       });
