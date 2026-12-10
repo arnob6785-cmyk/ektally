@@ -20,6 +20,7 @@ import {
   signSessionToken,
   verifyPassword,
 } from './auth.ts';
+import { lookupPathaoCustomerStats } from './pathaoRating.ts';
 import {
   createPasswordUserInDb,
   getUserByEmailInDb,
@@ -74,6 +75,7 @@ import {
   recomputePartnerSharesInDb,
   reconcileCustomerOrderInventoryInDb,
   renameBusinessInDb,
+  resolveActiveCourierIntegrationInDb,
   restoreDefaultExpenseCategoriesInDb,
   restockProductInDb,
   saveReceiptTemplateInDb,
@@ -3357,12 +3359,87 @@ export function createApiRouter(): express.Router {
         }
       }
 
-      const totalOrders = Math.max(matchingOrders.length, matchingParcels.length);
+      const totalOrdersLocal = Math.max(matchingOrders.length, matchingParcels.length);
       const terminalCount = deliveredCount + returnedCount + fraudCount;
-      let successRate = terminalCount > 0 ? Math.round((deliveredCount / terminalCount) * 100) : 100;
-      let hasHistory = terminalCount > 0 || totalOrders > 0;
-      let source: 'internal' | 'hybrid' = 'internal';
+      const localSuccessRate =
+        terminalCount > 0 ? Math.round((deliveredCount / terminalCount) * 100) : 100;
+      const localHasHistory = terminalCount > 0 || totalOrdersLocal > 0;
+
+      const localStats = {
+        totalOrders: totalOrdersLocal,
+        deliveredCount,
+        returnedCount,
+        fraudCount,
+        inProgressCount,
+        successRate: localSuccessRate,
+        hasHistory: localHasHistory,
+      };
+
+      let totalOrders = totalOrdersLocal;
+      let successRate = localSuccessRate;
+      let hasHistory = localHasHistory;
+      let source: 'internal' | 'pathao' | 'hybrid' = 'internal';
       let externalSummary: string | undefined;
+
+      // Resolve connected Pathao Merchant account (DB per-user/business or server .env)
+      const requestedBusinessId = (
+        parsed.data.businessId ||
+        String(req.headers['x-ektally-business-id'] || '')
+      ).trim();
+      const dbPathao = await resolveActiveCourierIntegrationInDb(authed.uid, {
+        provider: 'pathao',
+        businessId: requestedBusinessId || undefined,
+      });
+      const pathaoCreds =
+        dbPathao && dbPathao.username && dbPathao.password
+          ? {
+              username: dbPathao.username,
+              password: dbPathao.password,
+              clientId: dbPathao.clientId,
+              clientSecret: dbPathao.clientSecret,
+              environment: dbPathao.environment,
+            }
+          : process.env.PATHAO_USERNAME && process.env.PATHAO_PASSWORD
+          ? {
+              username: process.env.PATHAO_USERNAME.trim(),
+              password: process.env.PATHAO_PASSWORD.trim(),
+              clientId: (process.env.PATHAO_CLIENT_ID || '').trim(),
+              clientSecret: (process.env.PATHAO_CLIENT_SECRET || '').trim(),
+              environment: (process.env.PATHAO_BASE_URL || '').includes('sandbox')
+                ? 'sandbox'
+                : 'production',
+            }
+          : null;
+
+      const pathaoStats = await lookupPathaoCustomerStats(target11, pathaoCreds);
+
+      if (pathaoStats.available) {
+        if (pathaoStats.processed > 0) {
+          const combinedDelivered = deliveredCount + pathaoStats.delivered;
+          const combinedReturned = returnedCount + pathaoStats.returned;
+          const combinedTerminal = combinedDelivered + combinedReturned + fraudCount;
+          deliveredCount = combinedDelivered;
+          returnedCount = combinedReturned;
+          totalOrders = totalOrdersLocal + pathaoStats.processed;
+          successRate =
+            combinedTerminal > 0
+              ? Math.round((combinedDelivered / combinedTerminal) * 100)
+              : 100;
+          hasHistory = true;
+          source = terminalCount > 0 ? 'hybrid' : 'pathao';
+        } else {
+          if (pathaoStats.riskLevel === 'risky' && terminalCount === 0) {
+            hasHistory = true;
+            successRate = 25;
+          }
+          if (terminalCount === 0) {
+            source = 'pathao';
+          } else {
+            source = 'hybrid';
+          }
+        }
+        externalSummary = `Pathao: ${pathaoStats.customerRating || 'Checked'} (${pathaoStats.processed} processed · ${pathaoStats.delivered} delivered · ${pathaoStats.returned} returned)`;
+      }
 
       // Optional SSRF-allowlisted external courier fraud API integration if configured on server
       const extUrlRaw = (process.env.BD_COURIER_API_URL || '').trim();
@@ -3398,10 +3475,12 @@ export function createApiRouter(): express.Router {
                     source = 'hybrid';
                     hasHistory = true;
                     successRate =
-                      terminalCount > 0
+                      terminalCount > 0 || pathaoStats.processed > 0
                         ? Math.round((successRate + extSuccess) / 2)
                         : Math.round(extSuccess);
-                    externalSummary = `External courier score: ${Math.round(extSuccess)}%`;
+                    externalSummary = externalSummary
+                      ? `${externalSummary} · External: ${Math.round(extSuccess)}%`
+                      : `External courier score: ${Math.round(extSuccess)}%`;
                   }
                 }
               }
@@ -3424,6 +3503,8 @@ export function createApiRouter(): express.Router {
         successRate,
         hasHistory,
         source,
+        localStats,
+        pathaoStats,
         ...(externalSummary ? { externalSummary } : {}),
       });
     } catch (err) {

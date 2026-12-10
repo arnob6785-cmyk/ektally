@@ -597,6 +597,18 @@ export interface WebsiteIntegration {
   updatedAt?: Timestamp;
 }
 
+export interface PathaoCustomerRatingStats {
+  available: boolean;
+  processed: number;
+  delivered: number;
+  returned: number;
+  successRate: number | null;
+  customerRating: string;
+  riskLevel: 'safe' | 'moderate' | 'risky' | 'new' | 'unknown';
+  note?: string;
+  error?: string;
+}
+
 export interface PhoneFraudCheckResult {
   phone: string;
   totalOrders: number;
@@ -606,7 +618,17 @@ export interface PhoneFraudCheckResult {
   inProgressCount: number;
   successRate: number;
   hasHistory: boolean;
-  source: 'internal' | 'hybrid';
+  source: 'internal' | 'pathao' | 'hybrid';
   externalSummary?: string;
+  pathaoStats?: PathaoCustomerRatingStats;
+  localStats?: {
+    totalOrders: number;
+    deliveredCount: number;
+    returnedCount: number;
+    fraudCount: number;
+    inProgressCount: number;
+    successRate: number;
+    hasHistory: boolean;
+  };
 }
 

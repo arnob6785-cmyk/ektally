@@ -17,6 +17,7 @@ import {
   getCustomerPaidProductRevenue,
   resolveCustomerPayment,
 } from './utils';
+import { parsePathaoUserSuccessPayload } from '../../server/pathaoRating';
 
 function makeCustomer(overrides: Partial<Customer>): Customer {
   return {
@@ -536,4 +537,59 @@ test('expense CSV export & re-import skips TOTAL row and preserves description, 
   assert.equal(parsed.rows[0].paymentStatus, 'partial');
   assert.equal(parsed.rows[0].description, 'Partial deposit to Islampur supplier');
   assert.equal(parsed.rows[0].vendorOrCourier, 'Islampur Silk Mart');
+});
+
+test('parsePathaoUserSuccessPayload handles excellent, high-return new_customer, and empty Pathao records', () => {
+  const cleanBuyer = parsePathaoUserSuccessPayload({
+    data: {
+      customer: {
+        total_delivery: 29,
+        successful_delivery: 28,
+      },
+      customer_rating: 'excellent_customer',
+      message: 'This customer seems to have a very clean track record.',
+    },
+  });
+  assert.equal(cleanBuyer.available, true);
+  assert.equal(cleanBuyer.processed, 29);
+  assert.equal(cleanBuyer.delivered, 28);
+  assert.equal(cleanBuyer.returned, 1);
+  assert.equal(cleanBuyer.successRate, 97);
+  assert.equal(cleanBuyer.customerRating, 'Excellent');
+  assert.equal(cleanBuyer.riskLevel, 'safe');
+
+  // Even if Pathao labels 1 delivered / 3 returned as new_customer, EkTally classifies 25% as risky
+  const riskyLabeledNew = parsePathaoUserSuccessPayload({
+    data: {
+      customer: {
+        total_delivery: 4,
+        successful_delivery: 1,
+        cancelled_delivery: 3,
+      },
+      customer_rating: 'new_customer',
+      message: "We don't have enough information about this customer.",
+    },
+  });
+  assert.equal(riskyLabeledNew.available, true);
+  assert.equal(riskyLabeledNew.processed, 4);
+  assert.equal(riskyLabeledNew.delivered, 1);
+  assert.equal(riskyLabeledNew.returned, 3);
+  assert.equal(riskyLabeledNew.successRate, 25);
+  assert.equal(riskyLabeledNew.customerRating, 'New Customer');
+  assert.equal(riskyLabeledNew.riskLevel, 'risky');
+
+  const brandNew = parsePathaoUserSuccessPayload({
+    data: {
+      customer: {
+        total_delivery: 0,
+        successful_delivery: 0,
+      },
+      customer_rating: 'new_customer',
+    },
+  });
+  assert.equal(brandNew.available, true);
+  assert.equal(brandNew.processed, 0);
+  assert.equal(brandNew.successRate, null);
+  assert.equal(brandNew.customerRating, 'New Customer');
+  assert.equal(brandNew.riskLevel, 'new');
 });

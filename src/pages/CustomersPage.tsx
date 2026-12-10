@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
@@ -20,6 +20,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   Truck,
   Upload,
@@ -74,6 +75,7 @@ import {
 import { DashboardShell } from '../components/layout/DashboardShell';
 import { CustomerCsvImportModal } from '../components/customers/CustomerCsvImportModal';
 import { CustomerModal } from '../components/customers/CustomerModal';
+import { PathaoCustomerRatingCard } from '../components/pathao/PathaoCustomerRatingCard';
 import { PathaoDispatchModal } from '../components/pathao/PathaoDispatchModal';
 import { Button, Card, Modal } from '../components/ui';
 
@@ -125,6 +127,26 @@ function stripNonCloneable<T>(value: T): T {
   return out as T;
 }
 
+type BatchSafetyCategory = 'risky' | 'safe' | 'new' | 'pending';
+
+function classifyBatchSafetyCategory(
+  check: PhoneFraudCheckResult | null,
+  threshold: number
+): BatchSafetyCategory {
+  if (!check) return 'pending';
+  const belowThreshold = check.hasHistory && check.successRate < threshold;
+  if (belowThreshold || check.pathaoStats?.riskLevel === 'risky') {
+    return 'risky';
+  }
+  if (
+    (check.pathaoStats?.available && check.pathaoStats.processed > 0) ||
+    check.hasHistory
+  ) {
+    return 'safe';
+  }
+  return 'new';
+}
+
 export const CustomersPage: React.FC = () => {
   const { user } = useAuth();
   const { t } = useLanguage();
@@ -156,6 +178,24 @@ export const CustomersPage: React.FC = () => {
     customer: Customer;
     check: PhoneFraudCheckResult;
   } | null>(null);
+  const [safetyModal, setSafetyModal] = useState<{
+    customer: Customer;
+    check: PhoneFraudCheckResult | null;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+  const [batchSafetyModal, setBatchSafetyModal] = useState<{
+    loading: boolean;
+    total: number;
+    completed: number;
+    filter: 'all' | 'risky' | 'safe' | 'new';
+    results: Array<{
+      customer: Customer;
+      check: PhoneFraudCheckResult | null;
+      error: string | null;
+    }>;
+  } | null>(null);
+  const batchSafetyRunIdRef = useRef(0);
   const [returnPromptModal, setReturnPromptModal] = useState<{
     customer: Customer;
     nextStatus: CustomerOrderStatus;
@@ -604,6 +644,98 @@ export const CustomersPage: React.FC = () => {
     } finally {
       setCheckingFraudId((prev) => (prev === customer.id ? null : prev));
     }
+  };
+
+  const handleCheckCustomerSafety = async (customer: Customer) => {
+    if (!user) return;
+    setSafetyModal({ customer, check: null, loading: true, error: null });
+    try {
+      const check = await dbService.checkCourierPhoneScore(
+        customer.phone,
+        activeBusiness?.id || customer.businessId
+      );
+      setSafetyModal({ customer, check, loading: false, error: null });
+    } catch (err) {
+      setSafetyModal({
+        customer,
+        check: null,
+        loading: false,
+        error: err instanceof Error ? err.message : 'Unable to check customer safety.',
+      });
+    }
+  };
+
+  const handleCheckSelectedCustomersSafety = async () => {
+    if (!user || selectedCustomers.length === 0) return;
+    const targets = [...selectedCustomers];
+    const runId = batchSafetyRunIdRef.current + 1;
+    batchSafetyRunIdRef.current = runId;
+
+    setBatchSafetyModal({
+      loading: true,
+      total: targets.length,
+      completed: 0,
+      filter: 'all',
+      results: targets.map((customer) => ({
+        customer,
+        check: null,
+        error: null,
+      })),
+    });
+
+    const phonePromises = new Map<string, Promise<PhoneFraudCheckResult>>();
+    let nextIndex = 0;
+    const workerCount = Math.min(3, targets.length);
+
+    const runWorker = async () => {
+      while (nextIndex < targets.length) {
+        if (batchSafetyRunIdRef.current !== runId) return;
+        const idx = nextIndex;
+        nextIndex += 1;
+        const cust = targets[idx];
+        const phoneKey =
+          toLocalBdPhone11(cust.phone) || cust.phone.trim() || cust.id;
+        const bizId = activeBusiness?.id || cust.businessId;
+
+        try {
+          let pending = phonePromises.get(phoneKey);
+          if (!pending) {
+            pending = dbService.checkCourierPhoneScore(cust.phone, bizId);
+            phonePromises.set(phoneKey, pending);
+          }
+          const check = await pending;
+          if (batchSafetyRunIdRef.current !== runId) return;
+          setBatchSafetyModal((prev) => {
+            if (!prev) return prev;
+            const nextResults = [...prev.results];
+            nextResults[idx] = { customer: cust, check, error: null };
+            return {
+              ...prev,
+              completed: prev.completed + 1,
+              results: nextResults,
+            };
+          });
+        } catch (err) {
+          if (batchSafetyRunIdRef.current !== runId) return;
+          const message =
+            err instanceof Error ? err.message : 'Unable to check customer safety.';
+          setBatchSafetyModal((prev) => {
+            if (!prev) return prev;
+            const nextResults = [...prev.results];
+            nextResults[idx] = { customer: cust, check: null, error: message };
+            return {
+              ...prev,
+              completed: prev.completed + 1,
+              results: nextResults,
+            };
+          });
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    if (batchSafetyRunIdRef.current !== runId) return;
+    setBatchSafetyModal((prev) => (prev ? { ...prev, loading: false } : prev));
   };
 
   const handleApproveWebsiteOrder = async (
@@ -1176,6 +1308,17 @@ export const CustomersPage: React.FC = () => {
             <>
               <Button
                 type="button"
+                variant="secondary"
+                size="sm"
+                className="flex-1 sm:flex-none min-h-[40px] md:min-h-0"
+                disabled={Boolean(batchSafetyModal?.loading)}
+                onClick={() => void handleCheckSelectedCustomersSafety()}
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80] shrink-0" />
+                <span>Check Safety ({selectedCustomers.length})</span>
+              </Button>
+              <Button
+                type="button"
                 size="sm"
                 className="flex-1 sm:flex-none min-h-[40px] md:min-h-0"
                 disabled={checkingFraudId !== null}
@@ -1721,6 +1864,16 @@ export const CustomersPage: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={Boolean(batchSafetyModal?.loading)}
+                  onClick={() => void handleCheckSelectedCustomersSafety()}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                  <span>Check Safety ({selectedCustomers.length})</span>
+                </Button>
+                <Button
+                  type="button"
                   size="sm"
                   disabled={checkingFraudId !== null}
                   onClick={() => void openSelectedPathaoDispatch()}
@@ -2231,6 +2384,15 @@ export const CustomersPage: React.FC = () => {
                         <div className="flex items-center gap-2 ml-auto shrink-0">
                           <button
                             type="button"
+                            onClick={() => void handleCheckCustomerSafety(c)}
+                            aria-label={`Check safety for ${c.name}`}
+                            title="Check Pathao & Store Safety"
+                            className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] text-emerald-600 dark:text-[#4ade80] hover:border-emerald-400 rounded-lg cursor-pointer"
+                          >
+                            <ShieldCheck className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => {
                               setEditingCustomer(c);
                               setModalOpen(true);
@@ -2640,6 +2802,15 @@ export const CustomersPage: React.FC = () => {
                               </Button>
                               <button
                                 type="button"
+                                onClick={() => void handleCheckCustomerSafety(c)}
+                                aria-label={`Check safety for ${c.name}`}
+                                title="Check Pathao & Store Safety"
+                                className="p-1.5 text-emerald-600 dark:text-[#4ade80] hover:bg-emerald-50 dark:hover:bg-[#22c55e]/10 rounded-md cursor-pointer"
+                              >
+                                <ShieldCheck className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => {
                                   setEditingCustomer(c);
                                   setModalOpen(true);
@@ -2875,11 +3046,21 @@ export const CustomersPage: React.FC = () => {
                             }}
                             className="w-3.5 h-3.5 accent-[#22c55e]"
                           />
-                          <span>{check.successRate}% — Approve</span>
+                          <span>
+                            {check.successRate}%
+                            {check.pathaoStats?.available && check.pathaoStats.processed > 0
+                              ? ` (${check.pathaoStats.delivered}/${check.pathaoStats.processed} Pathao)`
+                              : ''}{' '}
+                            — Approve
+                          </span>
                         </label>
                       ) : (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 dark:bg-[#22c55e]/10 border border-emerald-200 dark:border-[#22c55e]/30 text-[11px] text-emerald-700 dark:text-[#4ade80]">
-                          {check?.hasHistory ? `${check.successRate}% OK` : 'Ready'}
+                          {check?.pathaoStats?.available && check.pathaoStats.processed > 0
+                            ? `${check.pathaoStats.delivered}/${check.pathaoStats.processed} Pathao (${check.pathaoStats.customerRating})`
+                            : check?.hasHistory
+                            ? `${check.successRate}% OK`
+                            : 'Ready'}
                         </span>
                       )}
                     </div>
@@ -2932,7 +3113,7 @@ export const CustomersPage: React.FC = () => {
       <Modal
         open={Boolean(fraudWarningModal)}
         onClose={() => setFraudWarningModal(null)}
-        maxWidthClass="max-w-md"
+        maxWidthClass="max-w-lg"
         title="Courier Success Rate Warning"
         subtitle="Verify with the buyer before sending this parcel to Pathao."
       >
@@ -2948,25 +3129,13 @@ export const CustomersPage: React.FC = () => {
               <p className="font-mono text-[11px]">
                 Customer: {fraudWarningModal.customer.name} · {fraudWarningModal.customer.phone}
               </p>
-              <div className="grid grid-cols-4 gap-2 pt-2 font-mono tabular-nums text-center">
-                <div className="p-1.5 rounded bg-white/60 dark:bg-[#09090b]/70">
-                  <span className="block text-[10px] opacity-75">Total</span>
-                  <strong>{fraudWarningModal.check.totalOrders}</strong>
-                </div>
-                <div className="p-1.5 rounded bg-white/60 dark:bg-[#09090b]/70 text-emerald-700 dark:text-[#4ade80]">
-                  <span className="block text-[10px] opacity-75">Delivered</span>
-                  <strong>{fraudWarningModal.check.deliveredCount}</strong>
-                </div>
-                <div className="p-1.5 rounded bg-white/60 dark:bg-[#09090b]/70 text-amber-700 dark:text-amber-300">
-                  <span className="block text-[10px] opacity-75">Returned</span>
-                  <strong>{fraudWarningModal.check.returnedCount}</strong>
-                </div>
-                <div className="p-1.5 rounded bg-white/60 dark:bg-[#09090b]/70 text-red-700 dark:text-red-400">
-                  <span className="block text-[10px] opacity-75">Fraud</span>
-                  <strong>{fraudWarningModal.check.fraudCount}</strong>
-                </div>
-              </div>
             </div>
+
+            <PathaoCustomerRatingCard
+              compact
+              result={fraudWarningModal.check}
+              threshold={activeFraudThreshold}
+            />
 
             <div className="flex flex-col-reverse sm:flex-row justify-end gap-2">
               <Button
@@ -2990,6 +3159,334 @@ export const CustomersPage: React.FC = () => {
             </div>
           </div>
         )}
+      </Modal>
+
+      {/* Customer Safety / Pathao Rating Check Modal */}
+      <Modal
+        open={Boolean(safetyModal)}
+        onClose={() => setSafetyModal(null)}
+        maxWidthClass="max-w-lg"
+        title="Customer Delivery Safety Check"
+        subtitle={
+          safetyModal
+            ? `${safetyModal.customer.name} · ${toLocalBdPhone11(safetyModal.customer.phone)}`
+            : ''
+        }
+      >
+        {safetyModal && (
+          <div className="p-4 sm:p-6 space-y-4 text-xs">
+            {safetyModal.loading ? (
+              <div className="py-8 text-center space-y-2 text-zinc-500 dark:text-zinc-400">
+                <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto" />
+                <p>Checking Pathao network & store history...</p>
+              </div>
+            ) : safetyModal.error ? (
+              <div className="p-3.5 rounded-xl border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300">
+                {safetyModal.error}
+              </div>
+            ) : safetyModal.check ? (
+              <PathaoCustomerRatingCard
+                result={safetyModal.check}
+                threshold={activeFraudThreshold}
+              />
+            ) : null}
+
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-[#27272a]">
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => setSafetyModal(null)}
+              >
+                Close
+              </Button>
+              <Button
+                type="button"
+                onClick={() => {
+                  const nextCustomer = safetyModal.customer;
+                  setSafetyModal(null);
+                  setPathaoCustomer(nextCustomer);
+                  setPathaoModalOpen(true);
+                }}
+              >
+                <Truck className="w-3.5 h-3.5" />
+                <span>Dispatch via Pathao</span>
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Bulk Selected Customers Pathao Safety Check Modal */}
+      <Modal
+        open={Boolean(batchSafetyModal)}
+        onClose={() => {
+          batchSafetyRunIdRef.current += 1;
+          setBatchSafetyModal(null);
+        }}
+        maxWidthClass="max-w-3xl"
+        title={`Bulk Customer Safety Check (${batchSafetyModal?.completed ?? 0}/${batchSafetyModal?.total ?? 0})`}
+        subtitle="Checking Pathao Merchant network history and your EkTally store records for each selected customer."
+      >
+        {batchSafetyModal && (() => {
+          const counts = {
+            all: batchSafetyModal.results.length,
+            risky: 0,
+            safe: 0,
+            new: 0,
+          };
+          const riskyIds = new Set<string>();
+          for (const item of batchSafetyModal.results) {
+            const cat = classifyBatchSafetyCategory(item.check, activeFraudThreshold);
+            if (cat === 'risky') {
+              counts.risky += 1;
+              riskyIds.add(item.customer.id);
+            } else if (cat === 'safe') {
+              counts.safe += 1;
+            } else if (cat === 'new') {
+              counts.new += 1;
+            }
+          }
+
+          const visibleResults = batchSafetyModal.results.filter((item) => {
+            if (batchSafetyModal.filter === 'all') return true;
+            return (
+              classifyBatchSafetyCategory(item.check, activeFraudThreshold) ===
+              batchSafetyModal.filter
+            );
+          });
+
+          const pct =
+            batchSafetyModal.total > 0
+              ? Math.round((batchSafetyModal.completed / batchSafetyModal.total) * 100)
+              : 100;
+
+          return (
+            <div className="p-4 sm:p-6 space-y-4 text-xs flex flex-col max-h-[82vh]">
+              {/* Progress Bar & Summary Stats */}
+              <div className="space-y-3 shrink-0">
+                {batchSafetyModal.loading && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-zinc-600 dark:text-zinc-400">
+                      <span className="inline-flex items-center gap-2">
+                        <span className="w-3.5 h-3.5 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin inline-block" />
+                        Checking Pathao & store records ({batchSafetyModal.completed} of{' '}
+                        {batchSafetyModal.total})...
+                      </span>
+                      <span className="font-mono">{pct}%</span>
+                    </div>
+                    <progress
+                      value={batchSafetyModal.completed}
+                      max={Math.max(1, batchSafetyModal.total)}
+                      aria-label="Bulk customer safety check progress"
+                      className="w-full h-1.5 rounded-full overflow-hidden bg-zinc-200 dark:bg-zinc-800 [&::-webkit-progress-bar]:bg-zinc-200 dark:[&::-webkit-progress-bar]:bg-zinc-800 [&::-webkit-progress-value]:bg-[#22c55e] [&::-moz-progress-bar]:bg-[#22c55e]"
+                    />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBatchSafetyModal((prev) =>
+                        prev ? { ...prev, filter: 'all' } : prev
+                      )
+                    }
+                    className={`rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+                      batchSafetyModal.filter === 'all'
+                        ? 'border-emerald-500 bg-emerald-50/70 dark:bg-[#22c55e]/10'
+                        : 'border-zinc-200 dark:border-[#27272a] bg-zinc-50 dark:bg-[#09090b]'
+                    }`}
+                  >
+                    <span className="block text-[10px] text-zinc-500 dark:text-zinc-400">
+                      Selected Total
+                    </span>
+                    <strong className="font-mono text-base text-zinc-900 dark:text-zinc-100">
+                      {counts.all}
+                    </strong>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBatchSafetyModal((prev) =>
+                        prev ? { ...prev, filter: 'safe' } : prev
+                      )
+                    }
+                    className={`rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+                      batchSafetyModal.filter === 'safe'
+                        ? 'border-emerald-500 bg-emerald-50/70 dark:bg-[#22c55e]/15'
+                        : 'border-emerald-200/80 dark:border-[#22c55e]/25 bg-emerald-50/40 dark:bg-[#22c55e]/5'
+                    }`}
+                  >
+                    <span className="block text-[10px] text-emerald-700 dark:text-emerald-300">
+                      Safe (≥{activeFraudThreshold}%)
+                    </span>
+                    <strong className="font-mono text-base text-emerald-700 dark:text-[#4ade80]">
+                      {counts.safe}
+                    </strong>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBatchSafetyModal((prev) =>
+                        prev ? { ...prev, filter: 'risky' } : prev
+                      )
+                    }
+                    className={`rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+                      batchSafetyModal.filter === 'risky'
+                        ? 'border-red-500 bg-red-50 dark:bg-red-500/15'
+                        : 'border-red-200/80 dark:border-red-500/25 bg-red-50/40 dark:bg-red-500/5'
+                    }`}
+                  >
+                    <span className="block text-[10px] text-red-700 dark:text-red-300">
+                      Risky (&lt;{activeFraudThreshold}%)
+                    </span>
+                    <strong className="font-mono text-base text-red-600 dark:text-red-400">
+                      {counts.risky}
+                    </strong>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBatchSafetyModal((prev) =>
+                        prev ? { ...prev, filter: 'new' } : prev
+                      )
+                    }
+                    className={`rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer ${
+                      batchSafetyModal.filter === 'new'
+                        ? 'border-sky-500 bg-sky-50 dark:bg-sky-500/15'
+                        : 'border-sky-200/80 dark:border-sky-500/25 bg-sky-50/40 dark:bg-sky-500/5'
+                    }`}
+                  >
+                    <span className="block text-[10px] text-sky-700 dark:text-sky-300">
+                      New / No History
+                    </span>
+                    <strong className="font-mono text-base text-sky-700 dark:text-sky-300">
+                      {counts.new}
+                    </strong>
+                  </button>
+                </div>
+              </div>
+
+              {/* Scrollable Results List */}
+              <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
+                {visibleResults.length === 0 ? (
+                  <div className="py-8 text-center text-zinc-500 dark:text-zinc-400">
+                    No customers match this filter.
+                  </div>
+                ) : (
+                  visibleResults.map(({ customer, check, error }) => {
+                    const sl = serialById[customer.id] ?? customer.serialNumber;
+                    const isChecked = selectedIds.has(customer.id);
+                    return (
+                      <div
+                        key={customer.id}
+                        className="rounded-xl border border-zinc-200 dark:border-[#27272a] bg-zinc-50/60 dark:bg-[#18181b]/50 p-3 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="inline-flex items-center gap-2 min-w-0 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={(e) => {
+                                setSelectedIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (e.target.checked) next.add(customer.id);
+                                  else next.delete(customer.id);
+                                  return next;
+                                });
+                              }}
+                              className="w-3.5 h-3.5 accent-[#22c55e] shrink-0"
+                            />
+                            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300">
+                              #{sl || '-'}
+                            </span>
+                            <span className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                              {customer.name}
+                            </span>
+                            <span className="text-zinc-500 dark:text-zinc-400 truncate">
+                              · {customer.district || 'Dhaka'}
+                            </span>
+                          </label>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              batchSafetyRunIdRef.current += 1;
+                              setBatchSafetyModal(null);
+                              setPathaoCustomer(customer);
+                              setPathaoModalOpen(true);
+                            }}
+                          >
+                            <Truck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                            <span>Pathao</span>
+                          </Button>
+                        </div>
+
+                        {error ? (
+                          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11px] text-red-600 dark:text-red-300">
+                            {customer.phone}: {error}
+                          </div>
+                        ) : check ? (
+                          <PathaoCustomerRatingCard
+                            compact
+                            result={check}
+                            threshold={activeFraudThreshold}
+                          />
+                        ) : (
+                          <div className="rounded-lg border border-zinc-200 dark:border-[#27272a] bg-white dark:bg-[#09090b] px-3 py-2.5 flex items-center gap-2 text-zinc-500 dark:text-zinc-400">
+                            <span className="w-3.5 h-3.5 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin inline-block" />
+                            <span>Checking {customer.phone}...</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Modal Footer */}
+              <div className="pt-3 border-t border-zinc-200 dark:border-[#27272a] flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-2 shrink-0">
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Tip: Uncheck any customer above or click Unselect Risky before dispatching.
+                </div>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {counts.risky > 0 && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      className="text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/10"
+                      onClick={() => {
+                        setSelectedIds((prev) => {
+                          const next = new Set(prev);
+                          for (const id of riskyIds) next.delete(id);
+                          return next;
+                        });
+                        batchSafetyRunIdRef.current += 1;
+                        setBatchSafetyModal(null);
+                      }}
+                    >
+                      <ShieldAlert className="w-3.5 h-3.5" />
+                      <span>Unselect Risky ({counts.risky})</span>
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      batchSafetyRunIdRef.current += 1;
+                      setBatchSafetyModal(null);
+                    }}
+                  >
+                    Close
+                  </Button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </Modal>
 
       {/* Return / Fraud Reason Prompt Modal */}

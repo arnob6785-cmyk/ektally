@@ -35,6 +35,7 @@ import {
 import { CourierProvider, Customer, PathaoParcel, PhoneFraudCheckResult } from '../types';
 import { DashboardShell } from '../components/layout/DashboardShell';
 import { CourierIntegrationsManager } from '../components/courier/CourierIntegrationsManager';
+import { PathaoCustomerRatingCard } from '../components/pathao/PathaoCustomerRatingCard';
 import { PathaoDispatchModal } from '../components/pathao/PathaoDispatchModal';
 import { Button, Card, Modal } from '../components/ui';
 
@@ -696,58 +697,44 @@ export const PathaoPage: React.FC = () => {
           </div>
 
           {/* Quick Phone Fraud / Delivery Score Checker */}
-          <form
-            onSubmit={handleManualPhoneFraudCheck}
-            className="pt-3 border-t border-zinc-200 dark:border-[#27272a] flex flex-col sm:flex-row sm:items-center gap-2 text-xs"
-          >
-            <label
-              htmlFor="pathao-phone-fraud-check"
-              className="inline-flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-300 shrink-0"
+          <div className="pt-3 border-t border-zinc-200 dark:border-[#27272a] space-y-3 text-xs">
+            <form
+              onSubmit={handleManualPhoneFraudCheck}
+              className="flex flex-col sm:flex-row sm:items-center gap-2"
             >
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
-              <span>Check Buyer Phone Ratio:</span>
-            </label>
-            <input
-              id="pathao-phone-fraud-check"
-              type="tel"
-              value={phoneToCheck}
-              onChange={(e) => setPhoneToCheck(e.target.value)}
-              placeholder="017XXXXXXXX or +8801..."
-              className="w-full sm:w-56 px-2.5 py-1.5 font-mono text-xs bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg focus:outline-none focus:border-[#22c55e]"
-            />
-            <Button
-              type="submit"
-              variant="secondary"
-              size="sm"
-              disabled={checkingPhone || phoneToCheck.trim().length < 8}
-            >
-              <span>{checkingPhone ? 'Checking...' : 'Check Ratio'}</span>
-            </Button>
+              <label
+                htmlFor="pathao-phone-fraud-check"
+                className="inline-flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-300 shrink-0"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                <span>Check Buyer Phone Ratio:</span>
+              </label>
+              <input
+                id="pathao-phone-fraud-check"
+                type="tel"
+                value={phoneToCheck}
+                onChange={(e) => setPhoneToCheck(e.target.value)}
+                placeholder="017XXXXXXXX or +8801..."
+                className="w-full sm:w-56 px-2.5 py-1.5 font-mono text-xs bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg focus:outline-none focus:border-[#22c55e]"
+              />
+              <Button
+                type="submit"
+                variant="secondary"
+                size="sm"
+                disabled={checkingPhone || phoneToCheck.trim().length < 8}
+              >
+                <span>{checkingPhone ? 'Checking...' : 'Check Ratio'}</span>
+              </Button>
+            </form>
 
             {phoneLookupResult && (
-              <div
-                className={`flex-1 px-3 py-1.5 rounded-lg border font-mono text-[11px] flex flex-wrap items-center justify-between gap-2 ${
-                  phoneLookupResult.hasHistory &&
-                  phoneLookupResult.successRate < activeFraudThreshold
-                    ? 'bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-300'
-                    : 'bg-emerald-50 dark:bg-[#22c55e]/10 border-emerald-200 dark:border-[#22c55e]/30 text-emerald-700 dark:text-[#4ade80]'
-                }`}
-              >
-                <span>
-                  {phoneLookupResult.hasHistory
-                    ? `${phoneLookupResult.phone}: ${phoneLookupResult.successRate}% success (${phoneLookupResult.deliveredCount} delivered / ${phoneLookupResult.returnedCount} returned / ${phoneLookupResult.fraudCount} fraud out of ${phoneLookupResult.totalOrders})`
-                    : `${phoneLookupResult.phone}: Clean — no past return/fraud records`}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setPhoneLookupResult(null)}
-                  className="text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
-                >
-                  ×
-                </button>
-              </div>
+              <PathaoCustomerRatingCard
+                result={phoneLookupResult}
+                threshold={activeFraudThreshold}
+                onClose={() => setPhoneLookupResult(null)}
+              />
             )}
-          </form>
+          </div>
         </Card>
 
         {/* Parcels List */}
@@ -1129,7 +1116,7 @@ export const PathaoPage: React.FC = () => {
           onClose={() => setFraudWarning(null)}
           title="Buyer Phone Fraud Gate Warning"
           subtitle={`Success rate is below your ${activeFraudThreshold}% threshold.`}
-          maxWidthClass="max-w-md"
+          maxWidthClass="max-w-lg"
         >
           <div className="p-5 space-y-4 text-xs">
             <div className="flex items-start gap-3 p-3 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30">
@@ -1141,12 +1128,13 @@ export const PathaoPage: React.FC = () => {
                 <p className="font-mono text-amber-800 dark:text-amber-300">
                   Delivery Score: {fraudWarning.score.successRate}% (Threshold: ≥{activeFraudThreshold}%)
                 </p>
-                <p className="text-zinc-600 dark:text-zinc-400">
-                  Delivered {fraudWarning.score.deliveredCount} / {fraudWarning.score.totalOrders} · Returned{' '}
-                  {fraudWarning.score.returnedCount} · Fraud / No-Call {fraudWarning.score.fraudCount}
-                </p>
               </div>
             </div>
+            <PathaoCustomerRatingCard
+              compact
+              result={fraudWarning.score}
+              threshold={activeFraudThreshold}
+            />
             <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed">
               Call and verify with this buyer before dispatching. Click confirm only if the buyer has confirmed delivery.
             </p>

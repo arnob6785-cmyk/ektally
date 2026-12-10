@@ -41,6 +41,7 @@ import {
   toLocalBdPhone11,
 } from '../../lib/utils';
 import { Button, Input, Modal, Select } from '../ui';
+import { PathaoCustomerRatingCard } from './PathaoCustomerRatingCard';
 
 export interface PathaoPrefillSeed {
   merchantOrderId?: string;
@@ -767,20 +768,18 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
                 <span>{checkingPhone ? '...' : 'Check'}</span>
               </Button>
             </div>
-            {phoneCheck && (
-              <p
-                className={`text-[11px] font-mono ${
-                  phoneCheck.hasHistory && phoneCheck.successRate < fraudThreshold
-                    ? 'text-red-600 dark:text-red-400'
-                    : 'text-emerald-700 dark:text-[#4ade80]'
-                }`}
-              >
-                {phoneCheck.hasHistory
-                  ? `Score: ${phoneCheck.successRate}% (Gate ≥${fraudThreshold}%) · Delivered ${phoneCheck.deliveredCount}/${phoneCheck.totalOrders} · Returned/Fraud ${phoneCheck.returnedCount + phoneCheck.fraudCount}`
-                  : 'No prior return/fraud history found for this number.'}
-              </p>
-            )}
           </div>
+
+          {phoneCheck && (
+            <div className="sm:col-span-2">
+              <PathaoCustomerRatingCard
+                compact
+                result={phoneCheck}
+                threshold={fraudThreshold}
+                onClose={() => setPhoneCheck(null)}
+              />
+            </div>
+          )}
 
           <Select
             label={t.pathao.districtLabel}
@@ -954,10 +953,15 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
                   Phone Delivery Ratio Below {fraudThreshold}% Gate ({fraudGateWarning.successRate}%)
                 </p>
                 <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5">
-                  Delivered {fraudGateWarning.deliveredCount} of {fraudGateWarning.totalOrders} orders · Returned {fraudGateWarning.returnedCount} · Fraud/No-Call {fraudGateWarning.fraudCount}. Contact the buyer before confirming live dispatch.
+                  Contact the buyer before confirming live dispatch.
                 </p>
               </div>
             </div>
+            <PathaoCustomerRatingCard
+              compact
+              result={fraudGateWarning}
+              threshold={fraudThreshold}
+            />
             <div className="flex flex-wrap justify-end gap-2">
               <Button
                 type="button"

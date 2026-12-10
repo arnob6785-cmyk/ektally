@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Plus, Trash2, Truck, Unlink } from 'lucide-react';
+import { Plus, ShieldCheck, Trash2, Truck, Unlink } from 'lucide-react';
 import {
   AppUser,
   Customer,
   CustomerNumberOption,
   CustomerOrderStatus,
+  PhoneFraudCheckResult,
   Product,
 } from '../../types';
 import { useLanguage } from '../../context/LanguageContext';
@@ -29,6 +30,7 @@ import {
   resolveCustomerPayment,
 } from '../../lib/utils';
 import { Button, Input, Modal, Select } from '../ui';
+import { PathaoCustomerRatingCard } from '../pathao/PathaoCustomerRatingCard';
 
 interface CustomerModalProps {
   open: boolean;
@@ -136,6 +138,9 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
 
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [checkingPhoneSafety, setCheckingPhoneSafety] = useState(false);
+  const [phoneSafetyResult, setPhoneSafetyResult] = useState<PhoneFraudCheckResult | null>(null);
+  const [phoneSafetyError, setPhoneSafetyError] = useState<string | null>(null);
 
   const businessProducts = useMemo(
     () => products.filter((p) => matchesBusiness(p.businessId)),
@@ -171,6 +176,9 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
     if (!open) return;
     setErrorMsg(null);
     setRecordAsNewOrder(false);
+    setCheckingPhoneSafety(false);
+    setPhoneSafetyResult(null);
+    setPhoneSafetyError(null);
     if (editingCustomer) {
       setSerialNumber(
         String(
@@ -846,15 +854,49 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                     onChange={(e) => setName(e.target.value)}
                     placeholder="e.g. Nusrat Jahan"
                   />
-                  <Input
-                    label="Phone Number *"
-                    required
-                    maxLength={20}
-                    value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
-                    placeholder="+88017XXXXXXXX or 017XXXXXXXX"
-                    className="font-mono"
-                  />
+                  <div className="flex items-end gap-1.5">
+                    <div className="flex-1 min-w-0">
+                      <Input
+                        label="Phone Number *"
+                        required
+                        maxLength={20}
+                        value={phone}
+                        onChange={(e) => {
+                          setPhone(e.target.value);
+                          setPhoneSafetyResult(null);
+                          setPhoneSafetyError(null);
+                        }}
+                        placeholder="+88017XXXXXXXX or 017XXXXXXXX"
+                        className="font-mono"
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      className="shrink-0 min-h-[38px]"
+                      disabled={checkingPhoneSafety || phone.trim().length < 8}
+                      onClick={() => {
+                        const cleaned = phone.trim();
+                        if (cleaned.length < 8) return;
+                        setCheckingPhoneSafety(true);
+                        setPhoneSafetyError(null);
+                        void dbService
+                          .checkCourierPhoneScore(cleaned, activeBusinessId)
+                          .then((res) => setPhoneSafetyResult(res))
+                          .catch((err) =>
+                            setPhoneSafetyError(
+                              err instanceof Error ? err.message : 'Unable to check customer safety.'
+                            )
+                          )
+                          .finally(() => setCheckingPhoneSafety(false));
+                      }}
+                      title="Check customer delivery history on Pathao & EkTally"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                      <span>{checkingPhoneSafety ? '...' : 'Check'}</span>
+                    </Button>
+                  </div>
                   <Select
                     label={t.customers.numberOptionLabel}
                     value={numberOption}
@@ -895,6 +937,21 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                     placeholder="e.g. Sector 6"
                   />
                 </div>
+
+                {phoneSafetyError && (
+                  <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-300">
+                    {phoneSafetyError}
+                  </div>
+                )}
+
+                {phoneSafetyResult && (
+                  <PathaoCustomerRatingCard
+                    compact
+                    result={phoneSafetyResult}
+                    threshold={settings?.fraudThresholdPercent ?? 50}
+                    onClose={() => setPhoneSafetyResult(null)}
+                  />
+                )}
 
                 <Input
                   label={t.customers.locationAddressLabel}
