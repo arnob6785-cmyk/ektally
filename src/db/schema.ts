@@ -273,6 +273,7 @@ export const customers = pgTable('customers', {
   unitPrice: doublePrecision('unit_price').notNull().default(0),
   items: jsonb('items').$type<StoredCustomerOrderItem[]>().notNull().default([]),
   deliveryCharge: doublePrecision('delivery_charge').notNull().default(0),
+  actualDeliveryCharge: doublePrecision('actual_delivery_charge'),
   amountToCollect: doublePrecision('amount_to_collect').notNull().default(0),
   paidAmount: doublePrecision('paid_amount').notNull().default(0),
   dueAmount: doublePrecision('due_amount').notNull().default(0),

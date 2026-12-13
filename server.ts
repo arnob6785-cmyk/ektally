@@ -425,7 +425,7 @@ const pathaoAreasCache = new Map<string, { expiresAt: number; data: PathaoAreaIt
 function normalizeLocationToken(val: string): string {
   return String(val || '')
     .toLowerCase()
-    .replace(/['"`&/.,\-_()]+/g, ' ')
+    .replace(/['"`’‘&/.,\-_()]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -591,12 +591,16 @@ function findBestPathaoZone(
   zones: PathaoZoneItem[],
   rawAddress: string,
   hintZone: string | null,
-  hintArea: string | null
+  hintArea: string | null,
+  extraAliases: string[] = []
 ): PathaoZoneItem | null {
   if (zones.length === 0) return null;
   const normAddr = normalizeLocationToken(rawAddress);
   const normHintZone = normalizeLocationToken(hintZone || '');
   const normHintArea = normalizeLocationToken(hintArea || '');
+  const normAliases = Array.from(
+    new Set(extraAliases.map((a) => normalizeLocationToken(a)).filter((a) => a.length >= 2))
+  );
 
   let best: PathaoZoneItem | null = null;
   let bestScore = 0;
@@ -638,6 +642,13 @@ function findBestPathaoZone(
     }
     if (normHintArea && (zn === normHintArea || containsLocationPhrase(zn, normHintArea))) {
       score = Math.max(score, 230 + normHintArea.length);
+    }
+    for (const alias of normAliases) {
+      if (zn === alias) {
+        score = Math.max(score, 250 + alias.length);
+      } else if (containsLocationPhrase(zn, alias) || containsLocationPhrase(alias, zn)) {
+        score = Math.max(score, 195 + alias.length);
+      }
     }
 
     if (score > bestScore) {
@@ -702,20 +713,34 @@ async function resolvePathaoCityIdByDistrict(
   return match?.city_id || null;
 }
 
-function formatPathaoValidationError(data: Record<string, unknown>, fallback: string): string {
-  const baseMessage = String(data.message || '').trim() || fallback;
-  const errors = data.errors;
-  if (!errors || typeof errors !== 'object') {
-    return baseMessage;
+function extractValidationMessages(val: unknown, prefix = '', out: string[] = []): string[] {
+  if (out.length >= 6 || val === null || val === undefined) return out;
+  if (typeof val === 'string') {
+    const clean = val.trim();
+    if (clean) out.push(prefix ? `${prefix}: ${clean}` : clean);
+    return out;
   }
-  const fieldMsgs: string[] = [];
-  for (const [field, val] of Object.entries(errors as Record<string, unknown>)) {
-    if (Array.isArray(val) && val.length > 0) {
-      fieldMsgs.push(`${field.replace(/_/g, ' ')}: ${String(val[0])}`);
-    } else if (typeof val === 'string' && val.trim()) {
-      fieldMsgs.push(`${field.replace(/_/g, ' ')}: ${val.trim()}`);
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      extractValidationMessages(item, prefix, out);
+      if (out.length >= 6) break;
+    }
+    return out;
+  }
+  if (typeof val === 'object') {
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      const label = k.replace(/_/g, ' ').trim();
+      const nextPrefix = prefix ? `${prefix} ${label}` : label;
+      extractValidationMessages(v, nextPrefix, out);
+      if (out.length >= 6) break;
     }
   }
+  return out;
+}
+
+function formatPathaoValidationError(data: Record<string, unknown>, fallback: string): string {
+  const baseMessage = String(data.message || '').trim() || fallback;
+  const fieldMsgs = extractValidationMessages(data.errors);
   if (fieldMsgs.length === 0) return baseMessage;
   return `${baseMessage} (${fieldMsgs.slice(0, 3).join('; ')})`;
 }
@@ -803,10 +828,26 @@ async function fetchMergedPathaoOrderDetail(
     portalParsed && portalParsed.discount > 0
       ? portalParsed.discount
       : hermesParsed?.discount || 0;
-  const totalFee =
+  const explicitTotalFee =
     portalParsed && portalParsed.totalFee > 0
       ? portalParsed.totalFee
       : hermesParsed?.totalFee || 0;
+  const forwardWithoutReturn = Math.max(
+    0,
+    Math.round((deliveryFee + codFee + additionalCharge - discount) * 100) / 100
+  );
+  const computedTotalFee = Math.max(
+    0,
+    Math.round((deliveryFee + codFee + returnFee + additionalCharge - discount) * 100) / 100
+  );
+  const totalFee =
+    explicitTotalFee > 0
+      ? returnFee > 0 &&
+        computedTotalFee > explicitTotalFee + 0.5 &&
+        Math.abs(explicitTotalFee - forwardWithoutReturn) <= 0.5
+        ? computedTotalFee
+        : explicitTotalFee
+      : computedTotalFee;
 
   const merged = {
     consignmentId:
@@ -1921,7 +1962,9 @@ async function startServer() {
       return;
     }
 
-    const { parseBdAddressDetails, BD_DISTRICT_ALIASES } = await import('./src/lib/bdLocations.ts');
+    const { parseBdAddressDetails, BD_DISTRICT_ALIASES, BD_ZONES_BY_DISTRICT } = await import(
+      './src/lib/bdLocations.ts'
+    );
     const localParsed = parseBdAddressDetails(rawAddress);
     let district = localParsed.district;
     let zone = localParsed.zone;
@@ -2012,11 +2055,16 @@ async function startServer() {
                 zoneId > 0 ? zones.find((z) => z.zone_id === zoneId) || null : null;
 
               if (!matchedZone) {
+                const catalogEntry = (BD_ZONES_BY_DISTRICT[district || ''] || []).find(
+                  (entry) =>
+                    entry.zone.toLowerCase() === String(zone || localParsed.zone || '').toLowerCase()
+                );
                 matchedZone = findBestPathaoZone(
                   zones,
                   rawAddress,
                   zone || localParsed.zone,
-                  area || localParsed.area
+                  area || localParsed.area,
+                  catalogEntry ? [catalogEntry.zone, ...catalogEntry.aliases] : []
                 );
               }
 

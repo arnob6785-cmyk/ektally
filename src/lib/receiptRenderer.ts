@@ -2090,6 +2090,104 @@ export async function downloadReceiptAsPng(
   }, 15000);
 }
 
+type PdfPageSpec = {
+  orientation: 'portrait' | 'landscape';
+  format: 'a4' | 'a5' | [number, number];
+  drawX: number;
+  drawY: number;
+  drawW: number;
+  drawH: number;
+};
+
+function getPdfPageSpec(
+  receipt: CustomerReceiptFormValues,
+  canvas: HTMLCanvasElement
+): PdfPageSpec {
+  if (receipt.paperStyle === 'pos_thermal' || receipt.paperStyle === 'thermal_58mm') {
+    const mmWidth = receipt.paperStyle === 'thermal_58mm' ? 58 : 80;
+    const mmHeight = Math.max(95, Math.round(mmWidth * (canvas.height / canvas.width)));
+    return {
+      orientation: 'portrait',
+      format: [mmWidth, mmHeight],
+      drawX: 0,
+      drawY: 0,
+      drawW: mmWidth,
+      drawH: mmHeight,
+    };
+  }
+
+  if (receipt.paperStyle === 'sticker_4x6') {
+    const mmWidth = 101.6;
+    const mmHeight = 152.4;
+    return {
+      orientation: 'portrait',
+      format: [mmWidth, mmHeight],
+      drawX: 0,
+      drawY: 0,
+      drawW: mmWidth,
+      drawH: mmHeight,
+    };
+  }
+
+  if (receipt.paperStyle === 'sticker_2x3') {
+    const ratio = canvas.width / canvas.height;
+    let drawW = 50.8;
+    let drawH = drawW / ratio;
+    if (drawH > 76.2) {
+      drawH = 76.2;
+      drawW = drawH * ratio;
+    }
+    return {
+      orientation: 'portrait',
+      format: [50.8, 76.2],
+      drawX: (50.8 - drawW) / 2,
+      drawY: 0,
+      drawW,
+      drawH,
+    };
+  }
+
+  if (receipt.paperStyle === 'sticker_3x2') {
+    const ratio = canvas.width / canvas.height;
+    let drawW = 76.2;
+    let drawH = drawW / ratio;
+    if (drawH > 50.8) {
+      drawH = 50.8;
+      drawW = drawH * ratio;
+    }
+    return {
+      orientation: 'landscape',
+      format: [76.2, 50.8],
+      drawX: (76.2 - drawW) / 2,
+      drawY: 0,
+      drawW,
+      drawH,
+    };
+  }
+
+  const format = receipt.paperStyle === 'a5_half' ? 'a5' : 'a4';
+  const pageWidth = format === 'a5' ? 148 : 210;
+  const pageHeight = format === 'a5' ? 210 : 297;
+  const margin = format === 'a5' ? 5 : 8;
+  const maxW = pageWidth - margin * 2;
+  const maxH = pageHeight - margin * 2;
+  const imgRatio = canvas.width / canvas.height;
+  let renderW = maxW;
+  let renderH = renderW / imgRatio;
+  if (renderH > maxH) {
+    renderH = maxH;
+    renderW = renderH * imgRatio;
+  }
+  return {
+    orientation: 'portrait',
+    format,
+    drawX: (pageWidth - renderW) / 2,
+    drawY: margin,
+    drawW: renderW,
+    drawH: renderH,
+  };
+}
+
 export async function downloadReceiptAsPdf(
   receipt: CustomerReceiptFormValues
 ): Promise<void> {
@@ -2098,90 +2196,171 @@ export async function downloadReceiptAsPdf(
     renderReceiptToCanvas(receipt),
   ]);
   const dataUrl = canvas.toDataURL('image/png');
-
-  if (receipt.paperStyle === 'pos_thermal' || receipt.paperStyle === 'thermal_58mm') {
-    const mmWidth = receipt.paperStyle === 'thermal_58mm' ? 58 : 80;
-    const mmHeight = Math.max(95, Math.round(mmWidth * (canvas.height / canvas.width)));
-    const pdf = new jsPDF({
-      orientation: 'portrait',
-      unit: 'mm',
-      format: [mmWidth, mmHeight],
-    });
-    pdf.addImage(dataUrl, 'PNG', 0, 0, mmWidth, mmHeight, undefined, 'FAST');
-    triggerBlobDownload(pdf.output('blob'), `${receipt.receiptNumber}.pdf`);
-    return;
-  }
-
-  if (receipt.paperStyle === 'sticker_4x6') {
-    const mmWidth = 101.6;
-    const mmHeight = 152.4;
-    const pdf = new jsPDF({
-      orientation: 'portrait',
-      unit: 'mm',
-      format: [mmWidth, mmHeight],
-    });
-    pdf.addImage(dataUrl, 'PNG', 0, 0, mmWidth, mmHeight, undefined, 'FAST');
-    triggerBlobDownload(pdf.output('blob'), `${receipt.receiptNumber}.pdf`);
-    return;
-  }
-
-  if (receipt.paperStyle === 'sticker_2x3') {
-    const pdf = new jsPDF({
-      orientation: 'portrait',
-      unit: 'mm',
-      format: [50.8, 76.2],
-    });
-    const ratio = canvas.width / canvas.height;
-    let drawW = 50.8;
-    let drawH = drawW / ratio;
-    if (drawH > 76.2) {
-      drawH = 76.2;
-      drawW = drawH * ratio;
-    }
-    const offsetX = (50.8 - drawW) / 2;
-    pdf.addImage(dataUrl, 'PNG', offsetX, 0, drawW, drawH, undefined, 'FAST');
-    triggerBlobDownload(pdf.output('blob'), `${receipt.receiptNumber}.pdf`);
-    return;
-  }
-
-  if (receipt.paperStyle === 'sticker_3x2') {
-    const pdf = new jsPDF({
-      orientation: 'landscape',
-      unit: 'mm',
-      format: [76.2, 50.8],
-    });
-    const ratio = canvas.width / canvas.height;
-    let drawW = 76.2;
-    let drawH = drawW / ratio;
-    if (drawH > 50.8) {
-      drawH = 50.8;
-      drawW = drawH * ratio;
-    }
-    const offsetX = (76.2 - drawW) / 2;
-    pdf.addImage(dataUrl, 'PNG', offsetX, 0, drawW, drawH, undefined, 'FAST');
-    triggerBlobDownload(pdf.output('blob'), `${receipt.receiptNumber}.pdf`);
-    return;
-  }
+  const spec = getPdfPageSpec(receipt, canvas);
 
   const pdf = new jsPDF({
-    orientation: 'portrait',
+    orientation: spec.orientation,
     unit: 'mm',
-    format: receipt.paperStyle === 'a5_half' ? 'a5' : 'a4',
+    format: spec.format,
   });
-  const pageWidth = pdf.internal.pageSize.getWidth();
-  const pageHeight = pdf.internal.pageSize.getHeight();
-  const margin = receipt.paperStyle === 'a5_half' ? 5 : 8;
-  const maxW = pageWidth - margin * 2;
-  const maxH = pageHeight - margin * 2;
-
-  const imgRatio = canvas.width / canvas.height;
-  let renderW = maxW;
-  let renderH = renderW / imgRatio;
-  if (renderH > maxH) {
-    renderH = maxH;
-    renderW = renderH * imgRatio;
-  }
-  const offsetX = (pageWidth - renderW) / 2;
-  pdf.addImage(dataUrl, 'PNG', offsetX, margin, renderW, renderH, undefined, 'FAST');
+  pdf.addImage(
+    dataUrl,
+    'PNG',
+    spec.drawX,
+    spec.drawY,
+    spec.drawW,
+    spec.drawH,
+    undefined,
+    'FAST'
+  );
   triggerBlobDownload(pdf.output('blob'), `${receipt.receiptNumber}.pdf`);
 }
+
+export async function downloadBulkReceiptsAsPdf(
+  receipts: CustomerReceiptFormValues[],
+  options?: {
+    layout?: 'per_page' | 'a4_grid';
+    filename?: string;
+    onProgress?: (done: number, total: number) => void;
+  }
+): Promise<void> {
+  if (receipts.length === 0) return;
+  const { jsPDF } = await import('jspdf');
+  const layout = options?.layout ?? 'per_page';
+  const filename =
+    options?.filename ||
+    `ektally-bulk-stickers-${receipts.length}-${new Date().toISOString().slice(0, 10)}.pdf`;
+
+  const rendered: Array<{
+    receipt: CustomerReceiptFormValues;
+    canvas: HTMLCanvasElement;
+    dataUrl: string;
+  }> = [];
+
+  for (let i = 0; i < receipts.length; i++) {
+    const receipt = receipts[i];
+    const canvas = await renderReceiptToCanvas(receipt);
+    const dataUrl = canvas.toDataURL('image/png');
+    rendered.push({ receipt, canvas, dataUrl });
+    options?.onProgress?.(i + 1, receipts.length);
+  }
+
+  const primaryStyle = rendered[0].receipt.paperStyle;
+  const canGridPack =
+    layout === 'a4_grid' &&
+    primaryStyle !== 'a4_clean' &&
+    primaryStyle !== 'dark_luxury';
+
+  if (canGridPack) {
+    const isLandscape = primaryStyle === 'sticker_4x6' || primaryStyle === 'a5_half';
+    const pdf = new jsPDF({
+      orientation: isLandscape ? 'landscape' : 'portrait',
+      unit: 'mm',
+      format: 'a4',
+    });
+
+    const pageW = pdf.internal.pageSize.getWidth();
+    const pageH = pdf.internal.pageSize.getHeight();
+    const margin = 6;
+    const gap = 4;
+
+    let cols = 2;
+    let rows = 3;
+    let cellW = 76.2;
+    let cellH = 50.8;
+
+    if (primaryStyle === 'sticker_2x3') {
+      cols = 3;
+      rows = 3;
+      cellW = 50.8;
+      cellH = 76.2;
+    } else if (primaryStyle === 'sticker_3x2') {
+      cols = 2;
+      rows = 5;
+      cellW = 76.2;
+      cellH = 50.8;
+    } else if (primaryStyle === 'sticker_4x6') {
+      cols = 2;
+      rows = 1;
+      cellW = 101.6;
+      cellH = 152.4;
+    } else if (primaryStyle === 'thermal_58mm') {
+      cols = 3;
+      rows = 2;
+      cellW = 58;
+      cellH = 135;
+    } else if (primaryStyle === 'pos_thermal') {
+      cols = 2;
+      rows = 2;
+      cellW = 80;
+      cellH = 135;
+    } else if (primaryStyle === 'a5_half') {
+      cols = 2;
+      rows = 1;
+      cellW = 138;
+      cellH = 196;
+    }
+
+    const totalGridW = cols * cellW + (cols - 1) * gap;
+    const totalGridH = rows * cellH + (rows - 1) * gap;
+    const startX = Math.max(margin, (pageW - totalGridW) / 2);
+    const startY = Math.max(margin, (pageH - totalGridH) / 2);
+    const perPage = cols * rows;
+
+    rendered.forEach((item, idx) => {
+      const slot = idx % perPage;
+      if (idx > 0 && slot === 0) {
+        pdf.addPage('a4', isLandscape ? 'landscape' : 'portrait');
+      }
+      const col = slot % cols;
+      const row = Math.floor(slot / cols);
+      const boxX = startX + col * (cellW + gap);
+      const boxY = startY + row * (cellH + gap);
+
+      const ratio = item.canvas.width / item.canvas.height;
+      let drawW = cellW;
+      let drawH = drawW / ratio;
+      if (drawH > cellH) {
+        drawH = cellH;
+        drawW = drawH * ratio;
+      }
+      const drawX = boxX + (cellW - drawW) / 2;
+      const drawY = boxY + (cellH - drawH) / 2;
+
+      pdf.setDrawColor(212, 212, 216);
+      pdf.setLineWidth(0.2);
+      pdf.rect(boxX, boxY, cellW, cellH);
+      pdf.addImage(item.dataUrl, 'PNG', drawX, drawY, drawW, drawH, undefined, 'FAST');
+    });
+
+    triggerBlobDownload(pdf.output('blob'), filename);
+    return;
+  }
+
+  const firstSpec = getPdfPageSpec(rendered[0].receipt, rendered[0].canvas);
+  const pdf = new jsPDF({
+    orientation: firstSpec.orientation,
+    unit: 'mm',
+    format: firstSpec.format,
+  });
+
+  rendered.forEach((item, idx) => {
+    const spec = getPdfPageSpec(item.receipt, item.canvas);
+    if (idx > 0) {
+      pdf.addPage(spec.format, spec.orientation);
+    }
+    pdf.addImage(
+      item.dataUrl,
+      'PNG',
+      spec.drawX,
+      spec.drawY,
+      spec.drawW,
+      spec.drawH,
+      undefined,
+      'FAST'
+    );
+  });
+
+  triggerBlobDownload(pdf.output('blob'), filename);
+}
+

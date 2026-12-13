@@ -169,6 +169,7 @@ export interface CourierParcelLookupResult {
 }
 
 export interface PathaoPricePlanResult {
+  price: number;
   basePrice: number;
   discount: number;
   promoDiscount: number;
@@ -529,8 +530,13 @@ export interface BusinessDataAdapter {
     customer: Customer,
     orderStatus: CustomerOrderStatus,
     bookedDate?: string,
-    returnReason?: string
+    returnReason?: string,
+    actualDeliveryCharge?: number | null
   ): Promise<void>;
+  bulkApplyPathaoStatuses(
+    user: AppUser,
+    updates: BulkPathaoStatusUpdateInput[]
+  ): Promise<{ appliedCount: number }>;
   approveWebsiteOrder(
     user: AppUser,
     customer: Customer,
@@ -662,6 +668,31 @@ export interface BusinessDataAdapter {
     matched: boolean;
     source: 'pathao' | 'local';
   }>;
+  fetchPathaoPricePlan(
+    params: {
+      storeId?: number;
+      cityId: number;
+      zoneId: number;
+      itemType?: 1 | 2;
+      deliveryType?: 12 | 48;
+      itemWeight?: number;
+      amountToCollect?: number;
+    },
+    ctx?: PathaoMerchantContext
+  ): Promise<PathaoPricePlanResult>;
+  fetchPathaoOrderDetail(
+    consignmentId: string,
+    ctx?: PathaoMerchantContext & { userId?: string; forceRefresh?: boolean }
+  ): Promise<PathaoOrderBillingResult>;
+  syncTrackablePathaoOrders(
+    user: AppUser,
+    options?: {
+      businessId?: string;
+      customerIds?: string[];
+      forceRefresh?: boolean;
+      maxUncached?: number;
+    }
+  ): Promise<PathaoSyncResult>;
   checkCourierPhoneScore(phone: string, businessId?: string): Promise<PhoneFraudCheckResult>;
   lookupCourierParcel(params: {
     consignmentId?: string;
@@ -2147,7 +2178,14 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
       dispatchMode = 'queued';
     }
 
-    const res = await apiFetch<{
+      const mergedCustomerSync = options.customerSync
+        ? {
+            ...options.customerSync,
+            ...(mode === 'api' && deliveryFee > 0 ? { actualDeliveryCharge: deliveryFee } : {}),
+          }
+        : undefined;
+
+      const res = await apiFetch<{
       parcelId: string;
       pathaoParcels: PathaoParcel[];
       customers?: Customer[];
@@ -2186,7 +2224,7 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
           orderStatus,
           dispatchMode,
         },
-        ...(options.customerSync ? { customerSync: options.customerSync } : {}),
+        ...(mergedCustomerSync ? { customerSync: mergedCustomerSync } : {}),
       }),
     });
 

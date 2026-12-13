@@ -9,6 +9,8 @@ import { cn, formatMoney, isEkTallyLogo, resolveReceiptLogoUrl } from '../../lib
 
 interface ReceiptPreviewProps {
   receipt: CustomerReceiptFormValues;
+  domId?: string | null;
+  className?: string;
 }
 
 const ZONE_LABELS = {
@@ -74,7 +76,11 @@ function getTextOnlyCourierLabel(courierName: string): string {
   return (cleaned || 'COURIER').toUpperCase();
 }
 
-export const ReceiptPreview: React.FC<ReceiptPreviewProps> = ({ receipt }) => {
+export const ReceiptPreview: React.FC<ReceiptPreviewProps> = ({
+  receipt,
+  domId = 'printable-receipt',
+  className,
+}) => {
   const isMini58 = receipt.paperStyle === 'thermal_58mm';
   const isThermal = receipt.paperStyle === 'pos_thermal' || isMini58;
   const isSticker2x3 = receipt.paperStyle === 'sticker_2x3';
@@ -218,15 +224,16 @@ export const ReceiptPreview: React.FC<ReceiptPreviewProps> = ({ receipt }) => {
     if (isSticker2x3) {
       return (
         <div
-          id="printable-receipt"
+          id={domId || undefined}
           style={{ fontSize: `${rootFontPx}px` }}
           className={cn(
-            'w-full mx-auto min-h-[480px] max-h-[495px] flex flex-col justify-between rounded-lg overflow-hidden border-2 transition-all shadow-2xl',
+            'printable-receipt-surface w-full mx-auto min-h-[480px] max-h-[495px] flex flex-col justify-between rounded-lg overflow-hidden border-2 transition-all shadow-2xl',
             fontClass,
             containerWidthClass,
             isDark
               ? 'bg-[#09090b] text-zinc-100 border-zinc-600'
-              : 'bg-white text-slate-900 border-slate-900'
+              : 'bg-white text-slate-900 border-slate-900',
+            className
           )}
         >
           <div className="h-1.5 w-full shrink-0" style={{ backgroundColor: accent }} />
@@ -424,16 +431,17 @@ export const ReceiptPreview: React.FC<ReceiptPreviewProps> = ({ receipt }) => {
 
     return (
       <div
-        id="printable-receipt"
+        id={domId || undefined}
         style={{ fontSize: `${rootFontPx}px` }}
         className={cn(
-          'w-full mx-auto rounded-lg overflow-hidden border-2 transition-all shadow-2xl',
+          'printable-receipt-surface w-full mx-auto rounded-lg overflow-hidden border-2 transition-all shadow-2xl',
           isSticker3x2 ? 'min-h-[320px] max-h-[340px] flex flex-col justify-between' : 'min-h-[630px] max-h-[655px] flex flex-col justify-between',
           fontClass,
           containerWidthClass,
           isDark
             ? 'bg-[#09090b] text-zinc-100 border-zinc-600'
-            : 'bg-white text-slate-900 border-slate-900'
+            : 'bg-white text-slate-900 border-slate-900',
+          className
         )}
       >
         <div className="h-1.5 w-full shrink-0" style={{ backgroundColor: accent }} />
@@ -693,15 +701,16 @@ export const ReceiptPreview: React.FC<ReceiptPreviewProps> = ({ receipt }) => {
 
   return (
     <div
-      id="printable-receipt"
+      id={domId || undefined}
       style={{ fontSize: `${rootFontPx}px` }}
       className={cn(
-        'w-full mx-auto rounded-xl overflow-hidden border transition-all shadow-2xl',
+        'printable-receipt-surface w-full mx-auto rounded-xl overflow-hidden border transition-all shadow-2xl',
         fontClass,
         containerWidthClass,
         isDark
           ? 'bg-[#09090b] text-zinc-100 border-[#27272a]'
-          : 'bg-white text-slate-900 border-slate-200'
+          : 'bg-white text-slate-900 border-slate-200',
+        className
       )}
     >
       {/* Top brand accent stripe */}

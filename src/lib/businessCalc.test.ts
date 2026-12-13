@@ -21,6 +21,12 @@ import { parsePathaoUserSuccessPayload } from '../../server/pathaoRating';
 import { CODE128_PATTERNS, encodeCode128Bars } from './barcode';
 import { parseBdAddressDetails } from './bdLocations';
 import {
+  isCustomerStatusTrackable,
+  mapPathaoStatusToCustomerStatus,
+  parsePathaoOrderBillingPayload,
+  parsePathaoPricePlanPayload,
+} from './pathaoStatus';
+import {
   isValidFontSizeValue,
   isValidLogoSizeValue,
   resolveFontScaleFactor,
@@ -29,6 +35,13 @@ import {
   resolveLogoScalePercent,
 } from './receiptSizing';
 import { customerReceiptSchema, receiptTemplateSchema } from './validators/schemas';
+import {
+  buildInitialReceiptDraft,
+  buildReceiptDraftFromCustomerOrder,
+  expandReceiptCopies,
+  findMatchingParcelForCustomer,
+  getPrintPageRuleForPaperStyle,
+} from './receiptBuilder';
 
 function makeCustomer(overrides: Partial<Customer>): Customer {
   return {
@@ -779,3 +792,191 @@ test('receiptTemplateSchema and customerReceiptSchema allow empty businessName w
   });
   assert.equal(missingBoth.success, false);
 });
+
+test('parseBdAddressDetails detects West Rampura & Rampura from quoted BD address string', () => {
+  const rampura = parseBdAddressDetails(
+    "244/1 Rampura kacha bazar ' West Rampura ' Dhaka -1212, Rampura, Dhaka"
+  );
+  assert.equal(rampura.matched, true);
+  assert.equal(rampura.district, 'Dhaka');
+  assert.equal(rampura.zone, 'Rampura & Banasree');
+  assert.equal(rampura.area, 'Rampura Kacha Bazar');
+
+  const westRampura = parseBdAddressDetails("House 10, West Rampura, Dhaka");
+  assert.equal(westRampura.matched, true);
+  assert.equal(westRampura.district, 'Dhaka');
+  assert.equal(westRampura.zone, 'Rampura & Banasree');
+  assert.equal(westRampura.area, 'West Rampura');
+});
+
+test('parsePathaoOrderBillingPayload preserves return fees, array payloads, and price plan quotes', () => {
+  const withExcludedReturnFee = parsePathaoOrderBillingPayload({
+    data: [
+      {
+        consignment_id: 'DT11223344',
+        order_status: 'Return',
+        fee_details: {
+          order_delivery_fee: 70,
+          cash_on_delivery_fee: 10,
+          return_delivery_fee: 35,
+          total_delivery_fee: 80,
+        },
+      },
+    ],
+  });
+  assert.equal(withExcludedReturnFee.consignmentId, 'DT11223344');
+  assert.equal(withExcludedReturnFee.deliveryFee, 70);
+  assert.equal(withExcludedReturnFee.codFee, 10);
+  assert.equal(withExcludedReturnFee.returnFee, 35);
+  assert.equal(withExcludedReturnFee.totalFee, 115);
+  assert.equal(withExcludedReturnFee.hasBillingBreakdown, true);
+
+  const plan = parsePathaoPricePlanPayload(
+    {
+      data: {
+        price: 70,
+        final_price: 70,
+        cod_enabled: true,
+        cod_percentage: 1,
+      },
+    },
+    1070
+  );
+  assert.equal(plan.price, 70);
+  assert.equal(plan.codFee, 10.7);
+  assert.equal(plan.totalFee, 80.7);
+});
+
+test('Pathao status helpers track non-final orders and map statuses accurately', () => {
+  assert.equal(isCustomerStatusTrackable('pending'), true);
+  assert.equal(isCustomerStatusTrackable('sent_to_hub'), true);
+  assert.equal(isCustomerStatusTrackable('booked'), true);
+  assert.equal(isCustomerStatusTrackable('paid_delivered'), false);
+  assert.equal(isCustomerStatusTrackable('unpaid_return'), false);
+
+  assert.equal(mapPathaoStatusToCustomerStatus('Delivered'), 'paid_delivered');
+  assert.equal(mapPathaoStatusToCustomerStatus('In_Transit'), 'sent_to_hub');
+  assert.equal(mapPathaoStatusToCustomerStatus('Return'), 'unpaid_return');
+  assert.equal(
+    mapPathaoStatusToCustomerStatus('Return', { currentStatus: 'paid_return', paidAmount: 70 }),
+    'paid_return'
+  );
+});
+
+test('total-preserving Edit Order delivery update keeps COD fixed, adjusts product price, and recalculates revenue', () => {
+  // Initial: product 1000 + delivery 70 = 1070 COD; Pathao later charges 110 total delivery
+  const keptTotal = 1070;
+  const extractedTotalDelivery = 110;
+  const adjustedProductPrice = keptTotal - extractedTotalDelivery;
+
+  const updatedDelivered = makeCustomer({
+    orderStatus: 'paid_delivered',
+    unitPrice: adjustedProductPrice,
+    items: [
+      {
+        id: 'i1',
+        productId: 'p1',
+        productName: 'Cotton Panjabi',
+        productColor: 'Olive',
+        productSize: 'L',
+        quantity: 1,
+        unitPrice: adjustedProductPrice,
+      },
+    ],
+    deliveryCharge: extractedTotalDelivery,
+    actualDeliveryCharge: extractedTotalDelivery,
+    amountToCollect: keptTotal,
+    paidAmount: keptTotal,
+    dueAmount: 0,
+  });
+  assert.equal(getCustomerPaidProductRevenue(updatedDelivered), 960);
+
+  // Unpaid return with actual Pathao cost (delivery + return fee = 115) deducts 115 from revenue
+  const returnedWithPathaoFee = makeCustomer({
+    orderStatus: 'unpaid_return',
+    deliveryCharge: 70,
+    actualDeliveryCharge: 115,
+    paidAmount: 0,
+    dueAmount: 0,
+  });
+  assert.equal(getCustomerPaidProductRevenue(returnedWithPathaoFee), -115);
+
+  // Paid return where buyer paid 70 delivery but Pathao charged 110 actual delivery -> -40 net
+  const paidReturnExtraPathao = makeCustomer({
+    orderStatus: 'paid_return',
+    deliveryCharge: 70,
+    actualDeliveryCharge: 110,
+    paidAmount: 70,
+    dueAmount: 0,
+  });
+  assert.equal(getCustomerPaidProductRevenue(paidReturnExtraPathao), -40);
+});
+
+test('bulk sticker builder maps customer + parcel, expands copies, and produces valid @page rules', () => {
+  const base = buildInitialReceiptDraft('Zaybor Official', '+8801711111111', 'Banani, Dhaka', 'BDT');
+  const customer = makeCustomer({
+    id: 'cst_bulk_1',
+    serialNumber: 42,
+    name: 'Nadia Rahman',
+    phone: '01712345678',
+    district: 'Dhaka',
+    zone: 'Uttara',
+    area: 'Sector 6',
+    deliveryCharge: 80,
+    paidAmount: 0,
+    orderStatus: 'pending',
+    items: [
+      {
+        id: 'it_1',
+        productId: 'p1',
+        productName: 'Mehnoor Kurti',
+        productColor: 'Red',
+        productSize: 'M',
+        quantity: 2,
+        unitPrice: 1200,
+      },
+    ],
+  });
+  const parcel = {
+    id: 'prc_1',
+    userId: 'u_1',
+    businessId: 'b_1',
+    customerId: 'cst_bulk_1',
+    recipientName: 'Nadia Rahman',
+    recipientPhone: '01712345678',
+    consignmentId: 'DT99887766',
+    merchantOrderId: 'ORD-42',
+    deliveryFee: 80,
+    itemQuantity: 2,
+    itemWeight: 0.7,
+    courierProvider: 'pathao' as const,
+  } as unknown as import('../types').PathaoParcel;
+
+  const matched = findMatchingParcelForCustomer(customer, [parcel]);
+  assert.equal(matched?.consignmentId, 'DT99887766');
+
+  const sticker = buildReceiptDraftFromCustomerOrder(customer, matched, base, {
+    paperStyle: 'sticker_2x3',
+    isCourierSticker: true,
+  });
+
+  assert.equal(sticker.receiptNumber, 'SL-0042');
+  assert.equal(sticker.paperStyle, 'sticker_2x3');
+  assert.equal(sticker.isCourierSticker, true);
+  assert.equal(sticker.pathaoConsignmentId, 'DT99887766');
+  assert.equal(sticker.subtotal, 2400);
+  assert.equal(sticker.grandTotal, 2480);
+  assert.equal(sticker.dueAmount, 2480);
+  assert.equal(sticker.status, 'cod');
+  assert.equal(customerReceiptSchema.safeParse(sticker).success, true);
+
+  const expanded = expandReceiptCopies([{ receipt: sticker, copies: 3 }]);
+  assert.equal(expanded.length, 3);
+  assert.equal(expanded[2].pathaoConsignmentId, 'DT99887766');
+
+  assert.match(getPrintPageRuleForPaperStyle('sticker_2x3', 'per_page'), /50\.8mm 76\.2mm/);
+  assert.match(getPrintPageRuleForPaperStyle('sticker_2x3', 'a4_grid'), /A4 portrait/);
+  assert.match(getPrintPageRuleForPaperStyle('sticker_4x6', 'a4_grid'), /A4 landscape/);
+});
+
+

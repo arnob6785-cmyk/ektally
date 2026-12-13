@@ -73,6 +73,7 @@ import {
   listPartnersInDb,
   listPathaoParcelsInDb,
   listProductPhotosInDb,
+  listProductsInDb,
   listProductStockLogsInDb,
   listWebsiteIntegrationsInDb,
   type ProductColorVariant,
@@ -1806,7 +1807,7 @@ export function createApiRouter(): express.Router {
       }
 
       const resolvedAmountToCollect =
-        explicitAmountToCollect > 0 && productSubtotal === 0 && sanitizedItems.length === 0
+        explicitAmountToCollect > 0 && productSubtotal === 0
           ? explicitAmountToCollect
           : Math.round((productSubtotal + deliveryCharge) * 100) / 100;
 

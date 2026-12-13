@@ -166,13 +166,27 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
   const [extractConsignmentId, setExtractConsignmentId] = useState('');
   const [extractingPathao, setExtractingPathao] = useState(false);
   const [extractedDetail, setExtractedDetail] = useState<PathaoOrderBillingResult | null>(null);
+  const [extractedDeliveryInput, setExtractedDeliveryInput] = useState('');
+  const [keepTotalFixedOnDeliveryEdit, setKeepTotalFixedOnDeliveryEdit] = useState(false);
   const [extractError, setExtractError] = useState<string | null>(null);
 
   const locationTouchedRef = useRef({ district: false, zone: false, area: false });
+  const deliveryTouchedRef = useRef(false);
   const actualDeliveryTouchedRef = useRef(false);
   const detectSeqRef = useRef(0);
   const pricePlanSeqRef = useRef(0);
   const addressDetectTimerRef = useRef<number | null>(null);
+  const latestProductRowsRef = useRef(productRows);
+  const latestOrderStatusRef = useRef(orderStatus);
+  const latestPaidAmountRef = useRef(paidAmount);
+  const latestDeliveryChargeRef = useRef(deliveryCharge);
+  const latestAmountToCollectRef = useRef(amountToCollectInput);
+
+  latestProductRowsRef.current = productRows;
+  latestOrderStatusRef.current = orderStatus;
+  latestPaidAmountRef.current = paidAmount;
+  latestDeliveryChargeRef.current = deliveryCharge;
+  latestAmountToCollectRef.current = amountToCollectInput;
 
   const linkedParcel = useMemo(() => {
     if (!editingCustomer) return null;
@@ -233,7 +247,10 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
     setPricePlanQuote(null);
     setPricePlanLoading(false);
     setExtractedDetail(null);
+    setExtractedDeliveryInput('');
     setExtractError(null);
+    setKeepTotalFixedOnDeliveryEdit(Boolean(editingCustomer));
+    deliveryTouchedRef.current = Boolean(editingCustomer);
     locationTouchedRef.current = {
       district: Boolean(editingCustomer),
       zone: Boolean(editingCustomer?.zone),
@@ -507,6 +524,36 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
           if (!editingCustomer && !actualDeliveryTouchedRef.current && quote.totalFee > 0) {
             setActualDeliveryCharge(String(quote.totalFee));
           }
+          const initialCustomerFee = Math.round(quote.price > 0 ? quote.price : quote.totalFee);
+          if (
+            !editingCustomer &&
+            !deliveryTouchedRef.current &&
+            latestDeliveryChargeRef.current.trim() === '' &&
+            initialCustomerFee > 0
+          ) {
+            setDeliveryCharge(String(initialCustomerFee));
+            const sub = computeSubtotalFromDrafts(latestProductRowsRef.current);
+            if (sub > 0) {
+              const nextTotal = Math.round((sub + initialCustomerFee) * 100) / 100;
+              setAmountToCollectInput(String(nextTotal));
+              syncPaymentForOrderTotal(
+                nextTotal,
+                latestOrderStatusRef.current,
+                latestPaidAmountRef.current,
+                initialCustomerFee
+              );
+            } else {
+              const cod = Math.max(0, Number(latestAmountToCollectRef.current) || 0);
+              if (cod > 0) {
+                syncPaymentForOrderTotal(
+                  cod,
+                  latestOrderStatusRef.current,
+                  latestPaidAmountRef.current,
+                  initialCustomerFee
+                );
+              }
+            }
+          }
         })
         .catch(() => {
           if (seq === pricePlanSeqRef.current) setPricePlanQuote(null);
@@ -677,7 +724,102 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
     syncPaymentForOrderTotal(nextTotal, orderStatus, paidAmount);
   };
 
+  const adjustProductRowsForTargetSubtotal = (
+    rows: OrderProductDraft[],
+    targetSubtotal: number
+  ): OrderProductDraft[] => {
+    const safeTarget = Math.max(0, Math.round(targetSubtotal * 100) / 100);
+    if (rows.length === 0) {
+      return [
+        {
+          ...createEmptyProductDraft(1),
+          quantity: '1',
+          unitPrice: String(safeTarget),
+        },
+      ];
+    }
+    if (rows.length === 1) {
+      const r0 = rows[0];
+      const qty = Math.max(1, Number(r0.quantity) || 1);
+      const unitPrice = Math.round((safeTarget / qty) * 100) / 100;
+      return [
+        {
+          ...r0,
+          quantity: r0.quantity || '1',
+          unitPrice: String(unitPrice),
+        },
+      ];
+    }
+    const currentSub = computeSubtotalFromDrafts(rows);
+    if (currentSub <= 0) {
+      const qty0 = Math.max(1, Number(rows[0].quantity) || 1);
+      return rows.map((row, idx) =>
+        idx === 0
+          ? {
+              ...row,
+              quantity: row.quantity || '1',
+              unitPrice: String(Math.round((safeTarget / qty0) * 100) / 100),
+            }
+          : { ...row, unitPrice: '0' }
+      );
+    }
+    const ratio = safeTarget / currentSub;
+    const scaled = rows.map((row) => {
+      const qty = Math.max(0, Number(row.quantity) || 0);
+      const oldPrice = Math.max(0, Number(row.unitPrice) || 0);
+      if (qty <= 0 || oldPrice <= 0) return row;
+      const newLine = qty * oldPrice * ratio;
+      return {
+        ...row,
+        unitPrice: String(Math.round((newLine / qty) * 100) / 100),
+      };
+    });
+    const drift = Math.round((safeTarget - computeSubtotalFromDrafts(scaled)) * 100) / 100;
+    if (Math.abs(drift) > 0 && Math.abs(drift) <= 1) {
+      const adjustIdx = scaled.findIndex((r) => (Number(r.quantity) || 0) === 1);
+      if (adjustIdx >= 0) {
+        const curUnit = Math.max(0, Number(scaled[adjustIdx].unitPrice) || 0);
+        scaled[adjustIdx] = {
+          ...scaled[adjustIdx],
+          unitPrice: String(Math.max(0, Math.round((curUnit + drift) * 100) / 100)),
+        };
+      }
+    }
+    return scaled;
+  };
+
+  const applyDeliveryChargeKeepingTotal = (
+    nextDeliveryStr: string,
+    options?: { setActualToo?: boolean }
+  ) => {
+    const nextDelivery = Math.max(0, Math.round((Number(nextDeliveryStr) || 0) * 100) / 100);
+    const keptTotal =
+      numericAmountToCollect > 0
+        ? Math.round(numericAmountToCollect * 100) / 100
+        : computedOrderTotal;
+    const targetProductNet = Math.max(0, Math.round((keptTotal - nextDelivery) * 100) / 100);
+    const nextRows = adjustProductRowsForTargetSubtotal(productRows, targetProductNet);
+
+    deliveryTouchedRef.current = true;
+    setDeliveryCharge(nextDeliveryStr);
+    if (options?.setActualToo) {
+      actualDeliveryTouchedRef.current = true;
+      setActualDeliveryCharge(String(nextDelivery));
+    }
+    setProductRows(nextRows);
+    setAmountToCollectInput(keptTotal > 0 ? String(keptTotal) : '');
+    syncPaymentForOrderTotal(keptTotal, orderStatus, paidAmount, nextDelivery);
+  };
+
   const handleDeliveryChargeChange = (val: string) => {
+    deliveryTouchedRef.current = true;
+    if (
+      keepTotalFixedOnDeliveryEdit &&
+      (numericAmountToCollect > 0 || computedOrderTotal > 0)
+    ) {
+      applyDeliveryChargeKeepingTotal(val);
+      return;
+    }
     setDeliveryCharge(val);
     const nextDelivery = Math.max(0, Number(val) || 0);
     if (computedProductSubtotal > 0) {
@@ -1071,6 +1213,9 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
       if (detail.total_fee > 0) {
         actualDeliveryTouchedRef.current = true;
         setActualDeliveryCharge(String(detail.total_fee));
+        setExtractedDeliveryInput(String(detail.total_fee));
+      } else {
+        setExtractedDeliveryInput('');
       }
     } catch (err) {
       setExtractError(
@@ -1902,6 +2047,20 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                         </button>
                       )}
                     </div>
+                    {editingCustomer && (
+                      <label className="flex items-start gap-2 pt-1 text-[11px] text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={keepTotalFixedOnDeliveryEdit}
+                          onChange={(e) => setKeepTotalFixedOnDeliveryEdit(e.target.checked)}
+                          className="mt-0.5 w-3.5 h-3.5 rounded accent-[#22c55e] shrink-0"
+                        />
+                        <span>
+                          Keep Total Amount ({formatMoney(computedOrderTotal, 'BDT')}) same &amp; adjust Product Price when editing delivery
+                        </span>
+                      </label>
+                    )}
+
                     {previewDeliveryDelta !== 0 && !isCustomerReturnedStatus(orderStatus) && (
                       <p
                         className={`text-[11px] font-mono ${
@@ -1923,7 +2082,7 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700 dark:text-[#4ade80]">
                           <DownloadCloud className="w-3.5 h-3.5" />
-                          <span>Extract Actual Delivery &amp; Status from Pathao</span>
+                          <span>Extract Total Delivery &amp; Status from Pathao</span>
                         </span>
                         {linkedParcel?.orderStatus && (
                           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-[#18181b] border border-zinc-200 dark:border-[#27272a] text-zinc-600 dark:text-zinc-300">
@@ -1961,7 +2120,7 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                         </p>
                       )}
                       {extractedDetail && (
-                        <div className="p-2.5 rounded-lg bg-emerald-50/70 dark:bg-[#22c55e]/10 border border-emerald-200 dark:border-[#22c55e]/30 text-[11px] space-y-1.5">
+                        <div className="p-3 rounded-lg bg-emerald-50/70 dark:bg-[#22c55e]/10 border border-emerald-200 dark:border-[#22c55e]/30 text-[11px] space-y-2.5">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="font-semibold text-zinc-800 dark:text-zinc-100">
                               Pathao Status: <span className="font-mono">{extractedDetail.order_status}</span>
@@ -1976,11 +2135,77 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                               <span>COD Fee: {formatMoney(extractedDetail.cod_fee, 'BDT')}</span>
                             )}
                             {extractedDetail.return_fee > 0 && (
-                              <span className="text-red-600 dark:text-red-400">
+                              <span className="text-red-600 dark:text-red-400 font-semibold">
                                 Return Fee: {formatMoney(extractedDetail.return_fee, 'BDT')}
                               </span>
                             )}
+                            {(extractedDetail.additional_charge || 0) > 0 && (
+                              <span>Extra: {formatMoney(extractedDetail.additional_charge || 0, 'BDT')}</span>
+                            )}
+                            {(extractedDetail.discount || 0) > 0 && (
+                              <span>Discount: -{formatMoney(extractedDetail.discount || 0, 'BDT')}</span>
+                            )}
                           </div>
+
+                          <div className="pt-2 border-t border-emerald-200/70 dark:border-[#22c55e]/20 space-y-2">
+                            <div className="flex flex-col sm:flex-row sm:items-end gap-2">
+                              <div className="flex-1 min-w-0">
+                                <label
+                                  htmlFor="extracted-total-delivery-input"
+                                  className="block text-[10px] font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+                                >
+                                  Set Total Delivery (৳)
+                                </label>
+                                <input
+                                  id="extracted-total-delivery-input"
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  value={extractedDeliveryInput}
+                                  onChange={(e) => setExtractedDeliveryInput(e.target.value)}
+                                  placeholder="Total delivery fee"
+                                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg focus:outline-none focus:border-[#22c55e]"
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                disabled={extractedDeliveryInput.trim() === ''}
+                                onClick={() =>
+                                  applyDeliveryChargeKeepingTotal(extractedDeliveryInput, {
+                                    setActualToo: true,
+                                  })
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-[#22c55e] hover:bg-[#16a34a] text-zinc-950 font-semibold text-[11px] cursor-pointer disabled:opacity-50 shrink-0"
+                              >
+                                Set Delivery &amp; Adjust Product Price
+                              </button>
+                            </div>
+
+                            {extractedDeliveryInput.trim() !== '' && (
+                              <p className="text-[10px] font-mono text-zinc-700 dark:text-zinc-300">
+                                Total stays{' '}
+                                <strong>{formatMoney(computedOrderTotal, 'BDT')}</strong> · Delivery →{' '}
+                                <strong>
+                                  {formatMoney(Math.max(0, Number(extractedDeliveryInput) || 0), 'BDT')}
+                                </strong>{' '}
+                                · Product Price →{' '}
+                                <strong className="text-emerald-700 dark:text-[#4ade80]">
+                                  {formatMoney(
+                                    Math.max(
+                                      0,
+                                      Math.round(
+                                        (computedOrderTotal -
+                                          Math.max(0, Number(extractedDeliveryInput) || 0)) *
+                                          100
+                                      ) / 100
+                                    ),
+                                    'BDT'
+                                  )}
+                                </strong>
+                              </p>
+                            )}
+                          </div>
+
                           {extractedDetail.mapped_customer_status &&
                             extractedDetail.mapped_customer_status !== orderStatus && (
                               <button
@@ -1990,9 +2215,9 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                                     extractedDetail.mapped_customer_status as CustomerOrderStatus
                                   )
                                 }
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#22c55e] text-zinc-950 font-semibold text-[10px] cursor-pointer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 font-semibold text-[10px] cursor-pointer"
                               >
-                                Apply Tag:{' '}
+                                Apply Status:{' '}
                                 {statusLabels[extractedDetail.mapped_customer_status] ||
                                   extractedDetail.mapped_customer_status}
                               </button>

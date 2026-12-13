@@ -268,6 +268,7 @@ export async function ensureDatabaseSchema(): Promise<void> {
       unit_price double precision NOT NULL DEFAULT 0,
       items jsonb NOT NULL DEFAULT '[]'::jsonb,
       delivery_charge double precision NOT NULL DEFAULT 0,
+      actual_delivery_charge double precision,
       amount_to_collect double precision NOT NULL DEFAULT 0,
       paid_amount double precision NOT NULL DEFAULT 0,
       due_amount double precision NOT NULL DEFAULT 0,
@@ -463,7 +464,7 @@ export async function ensureDatabaseSchema(): Promise<void> {
         (table_name = 'users' AND column_name IN ('password_hash', 'auth_provider'))
         OR (table_name = 'user_settings' AND column_name = 'fraud_threshold_percent')
         OR (table_name = 'expenses' AND column_name IN ('source_product_id', 'source_stock_log_id'))
-        OR (table_name = 'customers' AND column_name IN ('return_reason', 'source', 'approval_status', 'external_order_id'))
+        OR (table_name = 'customers' AND column_name IN ('return_reason', 'source', 'approval_status', 'external_order_id', 'actual_delivery_charge'))
         OR (table_name = 'business_partners' AND column_name = 'paid_amount')
         OR (table_name = 'customer_receipts' AND column_name = 'is_courier_sticker')
         OR (table_name = 'website_integrations' AND column_name = 'id')
@@ -501,14 +502,16 @@ export async function ensureDatabaseSchema(): Promise<void> {
     !has('customers', 'return_reason') ||
     !has('customers', 'source') ||
     !has('customers', 'approval_status') ||
-    !has('customers', 'external_order_id')
+    !has('customers', 'external_order_id') ||
+    !has('customers', 'actual_delivery_charge')
   ) {
     await execDdlSafe(sql`
       ALTER TABLE customers
       ADD COLUMN IF NOT EXISTS return_reason text NOT NULL DEFAULT '',
       ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'manual',
       ADD COLUMN IF NOT EXISTS approval_status text NOT NULL DEFAULT 'approved',
-      ADD COLUMN IF NOT EXISTS external_order_id text NOT NULL DEFAULT '';
+      ADD COLUMN IF NOT EXISTS external_order_id text NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS actual_delivery_charge double precision;
     `);
   }
 

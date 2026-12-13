@@ -545,3 +545,93 @@ export async function lookupPathaoCustomerStats(
   inFlightPhoneStatsRequests.set(statsCacheKey, work);
   return work;
 }
+
+export async function lookupPathaoConsignmentPortalDetail(
+  consignmentId: string,
+  creds: PathaoRatingCredentials | null,
+  options?: { forceRefresh?: boolean }
+) {
+  const cleanId = String(consignmentId || '').trim();
+  if (!cleanId || !creds || !creds.username || !creds.password) {
+    return null;
+  }
+  if (creds.environment === 'sandbox') {
+    return null;
+  }
+
+  const { parsePathaoOrderBillingPayload } = await import('../src/lib/pathaoStatus.ts');
+  const accountKey = creds.username.trim().toLowerCase();
+
+  return enqueueAccountLookup(accountKey, async () => {
+    try {
+      let auth = await getPathaoPanelToken(
+        creds,
+        'merchant_panel',
+        Boolean(options?.forceRefresh)
+      );
+
+      const queryPortalUrl = async (url: string, token: string) => {
+        const res = await fetchWithTimeout(url, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${token}`,
+            Origin: 'https://merchant.pathao.com',
+            Referer: 'https://merchant.pathao.com/',
+          },
+        });
+        const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+        return { ok: res.ok, status: res.status, data };
+      };
+
+      const candidateUrls = [
+        `https://merchant.pathao.com/api/v1/orders/${encodeURIComponent(cleanId)}`,
+        `https://merchant.pathao.com/api/v1/orders/${encodeURIComponent(cleanId)}/details`,
+        `https://merchant.pathao.com/api/v1/orders?search=${encodeURIComponent(cleanId)}`,
+      ];
+
+      let bestParsed: ReturnType<typeof parsePathaoOrderBillingPayload> | null = null;
+
+      for (const url of candidateUrls) {
+        let resp = await queryPortalUrl(url, auth.accessToken);
+        if (resp.status === 401) {
+          auth = await getPathaoPanelToken(creds, 'merchant_panel', true);
+          resp = await queryPortalUrl(url, auth.accessToken);
+        }
+        if (!resp.ok) continue;
+
+        let payloadForParse: unknown = resp.data;
+        const innerData = (resp.data?.data as Record<string, unknown> | unknown[] | undefined);
+        const searchRows = Array.isArray(innerData)
+          ? innerData
+          : innerData && typeof innerData === 'object' && Array.isArray(innerData.data)
+          ? innerData.data
+          : null;
+        if (searchRows && searchRows.length > 0) {
+          const matchedRow = searchRows.find((row) => {
+            if (!row || typeof row !== 'object') return false;
+            const cid = String((row as Record<string, unknown>).consignment_id || '').trim();
+            return cid.toLowerCase() === cleanId.toLowerCase();
+          });
+          payloadForParse = matchedRow || searchRows[0];
+        }
+
+        const parsed = parsePathaoOrderBillingPayload(payloadForParse, cleanId);
+        if (
+          !bestParsed ||
+          (parsed.hasBillingBreakdown && !bestParsed.hasBillingBreakdown) ||
+          (parsed.totalFee > bestParsed.totalFee && parsed.hasBillingBreakdown)
+        ) {
+          bestParsed = parsed;
+        }
+        if (bestParsed.hasBillingBreakdown && bestParsed.deliveryFee > 0) {
+          break;
+        }
+      }
+
+      return bestParsed;
+    } catch {
+      return null;
+    }
+  });
+}

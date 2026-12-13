@@ -34,8 +34,15 @@ import { useAuth } from '../../hooks/useAuth';
 import { useLanguage } from '../../context/LanguageContext';
 import { useMode } from '../../context/ModeContext';
 import { useTheme } from '../../context/ThemeContext';
-import { useCustomers, useProducts } from '../../hooks/useBusinessData';
+import { useCustomers, usePathaoParcels, useProducts } from '../../hooks/useBusinessData';
 import { dbService } from '../../lib/api/db';
+import {
+  closePathaoSyncModal,
+  dismissPathaoToast,
+  openPathaoSyncModal,
+  syncTrackableForBusiness,
+  usePathaoSyncStore,
+} from '../../lib/pathaoSyncStore';
 import {
   cn,
   EKTALLY_LOGO_LIGHT_URL,
@@ -46,6 +53,7 @@ import {
   getTodayDhakaDate,
   normalizeCustomerOrderStatus,
 } from '../../lib/utils';
+import { PathaoSyncModal } from '../pathao/PathaoSyncModal';
 import { LanguageToggle } from '../ui/LanguageToggle';
 import { ThemeToggle } from '../ui/ThemeToggle';
 import { PWAInstallButton } from '../ui/PWAControls';
@@ -79,7 +87,9 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
   } = useMode();
 
   const { customers } = useCustomers(user, Boolean(user) && mode === 'business');
+  const { parcels } = usePathaoParcels(user, Boolean(user) && mode === 'business');
   const { products } = useProducts(user, Boolean(user) && mode === 'business');
+  const pathaoSync = usePathaoSyncStore();
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
@@ -304,9 +314,27 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
         )
       : [];
 
-  const totalAlerts =
-    pendingWebsiteOrders.length + bookedReminders.length + lowStockProducts.length;
+  useEffect(() => {
+    if (!user || mode !== 'business' || parcels.length === 0) return;
+    const timer = window.setTimeout(() => {
+      void syncTrackableForBusiness(user, activeBusinessId, parcels, customers, {
+        forceRefresh: false,
+        maxUncached: 15,
+      });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [user, mode, activeBusinessId, parcels, customers]);
 
+  const pathaoSuggestions = mode === 'business' ? pathaoSync.suggestions : [];
+
+  const totalAlerts =
+    pathaoSuggestions.length +
+    pendingWebsiteOrders.length +
+    bookedReminders.length +
+    lowStockProducts.length;
+
+  const getPathaoAlertId = (s: (typeof pathaoSuggestions)[number]) =>
+    `pathao:${s.customerId}:${s.suggestedCustomerStatus || s.pathaoRawStatus}:${s.extractedTotalFee}`;
   const getWebsiteAlertId = (order: Customer) =>
     `web:${order.id}:${order.approvalStatus || 'pending'}`;
   const getBookedAlertId = (order: Customer) =>
@@ -315,12 +343,20 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
     `stock:${prod.id}:${prod.stockQty}`;
 
   const allAlertIds = [
+    ...pathaoSuggestions.map(getPathaoAlertId),
     ...pendingWebsiteOrders.map(getWebsiteAlertId),
     ...bookedReminders.map(getBookedAlertId),
     ...lowStockProducts.map(getStockAlertId),
   ];
 
   const unreadAlertsCount = allAlertIds.filter((id) => !readNotifIds.has(id)).length;
+  const unreadPathaoSuggestions = pathaoSuggestions.filter(
+    (s) => !readNotifIds.has(getPathaoAlertId(s))
+  );
+  const pathaoToastKey = unreadPathaoSuggestions
+    .map(getPathaoAlertId)
+    .sort()
+    .join('|');
 
   const markAlertsRead = (idsToMark: string[]) => {
     if (idsToMark.length === 0) return;
@@ -738,10 +774,66 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
                     <div className="max-h-[70vh] overflow-y-auto divide-y divide-[#27272a]">
                       {totalAlerts === 0 ? (
                         <div className="p-6 text-center text-xs text-zinc-400">
-                          All clear — no pending website orders, due bookings, or low stock alerts right now.
+                          All clear — no Pathao status updates, pending website orders, due bookings, or low stock alerts right now.
                         </div>
                       ) : (
                         <>
+                          {pathaoSuggestions.length > 0 && (
+                            <div className="p-3 space-y-2">
+                              <div className="flex items-center justify-between text-[11px] font-medium text-[#4ade80]">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <Truck className="w-3.5 h-3.5" />
+                                  <span>
+                                    Pathao Live Order Updates ({pathaoSuggestions.length})
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    markAlertsRead(pathaoSuggestions.map(getPathaoAlertId));
+                                    setNotifOpen(false);
+                                    openPathaoSyncModal();
+                                  }}
+                                  className="font-semibold hover:underline cursor-pointer"
+                                >
+                                  Select &amp; Update
+                                </button>
+                              </div>
+                              <div className="space-y-1.5">
+                                {pathaoSuggestions.slice(0, 5).map((s) => {
+                                  const alertId = getPathaoAlertId(s);
+                                  return (
+                                    <button
+                                      key={s.customerId}
+                                      type="button"
+                                      onClick={() => {
+                                        markAlertsRead([alertId]);
+                                        setNotifOpen(false);
+                                        openPathaoSyncModal();
+                                      }}
+                                      className="w-full text-left p-2.5 rounded-lg bg-[#09090b] border border-[#27272a] hover:bg-[#18181b] hover:border-[#22c55e]/40 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                                    >
+                                      <div className="min-w-0">
+                                        <p className="font-medium text-zinc-100 truncate">
+                                          {s.customerName} · {s.consignmentId}
+                                        </p>
+                                        <p className="text-[11px] text-zinc-400 truncate">
+                                          Pathao: <span className="text-[#4ade80]">{s.pathaoRawStatus}</span>
+                                          {s.extractedTotalFee > 0
+                                            ? ` · Fee ${formatMoney(s.extractedTotalFee, 'BDT')}`
+                                            : ''}
+                                        </p>
+                                      </div>
+                                      <span className="px-2 py-0.5 text-[10px] font-semibold bg-[#22c55e]/15 border border-[#22c55e]/30 text-[#4ade80] rounded shrink-0">
+                                        Review
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
                           {pendingWebsiteOrders.length > 0 && (
                             <div className="p-3 space-y-2">
                               <div className="flex items-center justify-between text-[11px] font-medium text-sky-400">
@@ -1342,6 +1434,77 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({
 
         <main className="flex-1 min-w-0 pb-[env(safe-area-inset-bottom)]">{children}</main>
       </div>
+
+      {mode === 'business' &&
+        user &&
+        unreadPathaoSuggestions.length > 0 &&
+        pathaoToastKey &&
+        pathaoSync.dismissedToastKey !== pathaoToastKey &&
+        !pathaoSync.modalOpen && (
+          <div className="fixed bottom-4 right-4 z-40 w-[min(22rem,calc(100vw-2rem))] rounded-xl bg-[#121214] border border-[#22c55e]/40 shadow-2xl p-3.5 space-y-2.5 no-print">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2 min-w-0">
+                <div className="w-7 h-7 rounded-lg bg-[#22c55e]/15 border border-[#22c55e]/30 flex items-center justify-center shrink-0">
+                  <Truck className="w-4 h-4 text-[#4ade80]" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-zinc-100">
+                    {unreadPathaoSuggestions.length} Pathao Order Update
+                    {unreadPathaoSuggestions.length === 1 ? '' : 's'}
+                  </p>
+                  <p className="text-[11px] text-zinc-400 leading-snug mt-0.5">
+                    {unreadPathaoSuggestions
+                      .slice(0, 2)
+                      .map((s) => `${s.customerName} (${s.pathaoRawStatus})`)
+                      .join(', ')}
+                    {unreadPathaoSuggestions.length > 2
+                      ? ` +${unreadPathaoSuggestions.length - 2} more`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss Pathao notification"
+                onClick={() => dismissPathaoToast(pathaoToastKey)}
+                className="text-zinc-500 hover:text-zinc-200 p-1 -mr-1 -mt-1 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  markAlertsRead(unreadPathaoSuggestions.map(getPathaoAlertId));
+                  dismissPathaoToast(pathaoToastKey);
+                }}
+                className="px-2.5 py-1.5 text-[11px] font-medium text-zinc-400 hover:text-zinc-200 cursor-pointer"
+              >
+                Mark read
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  markAlertsRead(unreadPathaoSuggestions.map(getPathaoAlertId));
+                  dismissPathaoToast(pathaoToastKey);
+                  openPathaoSyncModal();
+                }}
+                className="px-3 py-1.5 text-[11px] font-semibold bg-[#22c55e] hover:bg-[#16a34a] text-zinc-950 rounded-lg cursor-pointer"
+              >
+                Select Orders &amp; Set Status
+              </button>
+            </div>
+          </div>
+        )}
+
+      {user && mode === 'business' && (
+        <PathaoSyncModal
+          open={pathaoSync.modalOpen}
+          user={user}
+          onClose={closePathaoSyncModal}
+        />
+      )}
     </div>
   );
 };

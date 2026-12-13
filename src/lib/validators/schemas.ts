@@ -248,6 +248,9 @@ export const customerSchema = z.object({
   unitPrice: z.coerce.number().min(0, 'Tk per product cannot be negative.').max(999999999).default(0),
   items: z.array(customerOrderItemSchema).max(30).optional(),
   deliveryCharge: z.coerce.number().min(0, 'Delivery charge cannot be negative.').max(999999999).default(0),
+  actualDeliveryCharge: z
+    .union([z.null(), z.coerce.number().min(0, 'Actual delivery cost cannot be negative.').max(999999999)])
+    .optional(),
   amountToCollect: z.coerce.number().min(0, 'Amount to collect cannot be negative.').max(999999999).default(0),
   paidAmount: z.coerce.number().min(0, 'Paid Tk cannot be negative.').max(999999999).default(0),
   dueAmount: z.coerce.number().min(0, 'Due Tk cannot be negative.').max(999999999).default(0),
@@ -328,6 +331,9 @@ export const customerImportRowSchema = z.object({
   unitPrice: z.coerce.number().min(0).max(999999999).default(0),
   items: z.array(customerOrderItemSchema).max(30).optional(),
   deliveryCharge: z.coerce.number().min(0).max(999999999).default(0),
+  actualDeliveryCharge: z
+    .union([z.literal(''), z.null(), z.coerce.number().min(0).max(999999999)])
+    .optional(),
   amountToCollect: z.coerce.number().min(0).max(999999999).default(0),
   paidAmount: z.coerce.number().min(0).max(999999999).optional(),
   dueAmount: z.coerce.number().min(0).max(999999999).optional(),

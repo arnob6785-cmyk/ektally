@@ -288,6 +288,7 @@ export interface Customer {
   unitPrice?: number;
   items?: CustomerOrderItem[];
   deliveryCharge?: number;
+  actualDeliveryCharge?: number | null;
   amountToCollect?: number;
   paidAmount?: number;
   dueAmount?: number;

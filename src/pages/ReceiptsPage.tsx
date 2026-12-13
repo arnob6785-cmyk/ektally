@@ -8,6 +8,7 @@ import {
   FileDown,
   FilePlus2,
   ImagePlus,
+  Layers,
   Loader2,
   Minus,
   PackagePlus,
@@ -22,6 +23,7 @@ import {
   Truck,
 } from 'lucide-react';
 import { DashboardShell } from '../components/layout/DashboardShell';
+import { BulkStickerPanel } from '../components/receipts/BulkStickerPanel';
 import { ReceiptPreview } from '../components/receipts/ReceiptPreview';
 import { Button, Card, Input, Select } from '../components/ui';
 import { SearchableCombobox } from '../components/ui/SearchableCombobox';
@@ -56,23 +58,26 @@ import {
   parseBdAddressDetails,
 } from '../lib/bdLocations';
 import { processImageAsset } from '../lib/api/storage';
+import {
+  buildInitialReceiptDraft,
+  buildReceiptDraftFromCustomerOrder,
+  computeReceiptTotals as computeTotals,
+  findMatchingParcelForCustomer,
+  getPrintPageRuleForPaperStyle,
+} from '../lib/receiptBuilder';
 import { downloadReceiptAsPdf, downloadReceiptAsPng } from '../lib/receiptRenderer';
 import {
   BD_COURIERS,
   BD_DISTRICTS,
   cn,
-  COURIER_PROVIDER_LABELS,
   EKTALLY_LOGO_URL,
   formatMoney,
   generateReceiptNumber,
-  getCustomerOrderItems,
   getNowDhakaDateTime,
   isEkTallyLogo,
   isValidBdPhone,
   normalizeBdPhone,
-  normalizeCustomerOrderStatus,
   RECEIPT_PAYMENT_METHODS,
-  toLocalBdPhone11,
 } from '../lib/utils';
 import {
   CustomerReceiptFormValues,
@@ -149,94 +154,7 @@ const MEMO_TITLE_PRESETS = ['Money Receipt', 'Cash Memo', 'Invoice', 'Sales Memo
 const DEFAULT_FOOTER =
   'Thank you for shopping with us! For returns or exchanges within 3 days, keep this receipt intact.';
 
-function computeTotals(
-  items: ReceiptLineItem[],
-  deliveryCharge: number,
-  discountAmount: number,
-  vatPercent: number,
-  paidAmount: number
-) {
-  const subtotal = Math.max(
-    0,
-    Math.round(items.reduce((sum, it) => sum + (Number(it.total) || 0), 0) * 100) / 100
-  );
-  const taxable = Math.max(0, subtotal - Math.max(0, discountAmount));
-  const vatAmount = Math.max(
-    0,
-    Math.round(((taxable * Math.max(0, vatPercent)) / 100) * 100) / 100
-  );
-  const grandTotal = Math.max(
-    0,
-    Math.round((taxable + vatAmount + Math.max(0, deliveryCharge)) * 100) / 100
-  );
-  const dueAmount = Math.max(
-    0,
-    Math.round((grandTotal - Math.max(0, paidAmount)) * 100) / 100
-  );
-  return { subtotal, vatAmount, grandTotal, dueAmount };
-}
-
-function buildInitialDraft(
-  businessName: string,
-  businessPhone: string,
-  businessAddress: string,
-  currency: CurrencyCode
-): CustomerReceiptFormValues {
-  const items: ReceiptLineItem[] = [
-    { name: 'Signature Product', sku: 'BD-ITEM-01', qty: 1, unitPrice: 1250, total: 1250 },
-  ];
-  const deliveryCharge = 0;
-  const totals = computeTotals(items, deliveryCharge, 0, 0, 0);
-  const { date, time } = getNowDhakaDateTime();
-
-  return {
-    receiptNumber: generateReceiptNumber(),
-    issueDate: date,
-    issueTime: time,
-    memoTitle: 'Money Receipt',
-    status: 'cod',
-    paymentMethod: 'Cash on Delivery',
-    businessName: businessName || 'EkTally',
-    businessTagline: 'Dhaka Retail & E-Commerce',
-    businessPhone: businessPhone || '',
-    businessAddress: businessAddress || 'Dhaka, Bangladesh',
-    logoType: 'uploaded',
-    logoText: (businessName || 'ET').slice(0, 2).toUpperCase(),
-    logoDataUrl: EKTALLY_LOGO_URL,
-    logoSize: 'md',
-    logoPosition: 'left',
-    textStyle: 'modern_sans',
-    fontSizeScale: 'md',
-    accentColor: '#16a34a',
-    headerBgColor: '#f8fafc',
-    paperStyle: 'a4_clean',
-    customerName: '',
-    customerPhone: '',
-    customerEmail: '',
-    customerAddress: '',
-    customerDistrict: 'Dhaka',
-    deliveryZone: 'inside_dhaka',
-    courierName: 'Pathao Courier',
-    items,
-    currency,
-    subtotal: totals.subtotal,
-    deliveryCharge,
-    discountAmount: 0,
-    vatPercent: 0,
-    vatAmount: totals.vatAmount,
-    grandTotal: totals.grandTotal,
-    paidAmount: 0,
-    dueAmount: totals.dueAmount,
-    footerNote: DEFAULT_FOOTER,
-    isCourierSticker: false,
-    pathaoConsignmentId: '',
-    pathaoOrderId: '',
-    recipientZone: '',
-    recipientArea: '',
-    itemQuantity: 1,
-    itemWeight: 0.5,
-  };
-}
+const buildInitialDraft = buildInitialReceiptDraft;
 
 export const ReceiptsPage: React.FC = () => {
   const { user, isAuthorized } = useAuth();
@@ -277,6 +195,11 @@ export const ReceiptsPage: React.FC = () => {
     [allReceipts, mode, matchesBusiness]
   );
 
+  const [studioMode, setStudioMode] = useState<'single' | 'bulk'>('single');
+  const [incomingBulkCustomerIds, setIncomingBulkCustomerIds] = useState<string[]>([]);
+  const [incomingBulkParcels, setIncomingBulkParcels] = useState<
+    Record<string, PathaoParcel | null | undefined>
+  >({});
   const [activeTab, setActiveTab] = useState<StudioTab>('customer');
   const [editingReceipt, setEditingReceipt] = useState<CustomerReceipt | undefined>(undefined);
   const [draft, setDraft] = useState<CustomerReceiptFormValues>(() =>
@@ -482,168 +405,42 @@ export const ReceiptsPage: React.FC = () => {
 
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Pre-fill customer, order items & Pathao parcel details if navigated from CustomersPage
+  // Pre-fill single or bulk customer orders if navigated from CustomersPage
   useEffect(() => {
     const stateObj = location.state as {
       customer?: Customer;
       parcel?: PathaoParcel | null;
+      bulkCustomers?: Customer[];
+      parcelsByCustomer?: Record<string, PathaoParcel | null | undefined>;
     } | null;
+
+    if (Array.isArray(stateObj?.bulkCustomers) && stateObj.bulkCustomers.length > 0) {
+      setIncomingBulkCustomerIds(stateObj.bulkCustomers.map((c) => c.id));
+      setIncomingBulkParcels(stateObj.parcelsByCustomer || {});
+      setStudioMode('bulk');
+      setFeedback({
+        type: 'success',
+        text: `Loaded ${stateObj.bulkCustomers.length} selected order${
+          stateObj.bulkCustomers.length === 1 ? '' : 's'
+        } into the Bulk Sticker & Receipt Print Queue.`,
+      });
+      return;
+    }
+
     const incoming = stateObj?.customer;
     const incomingParcel = stateObj?.parcel || null;
     if (!incoming) return;
 
+    setStudioMode('single');
     setSelectedCustomerId(incoming.id);
     setLoadedFromCustomerOrder(true);
     setEditingReceipt(undefined);
 
-    setDraft((prev) => {
-      const orderItems = getCustomerOrderItems(incoming);
-      let nextItems: ReceiptLineItem[];
-      if (orderItems.length > 0) {
-        nextItems = orderItems.map((it) => {
-          const baseName = it.productName?.trim() || 'Product';
-          const detailParts = [it.productColor?.trim(), it.productSize?.trim()]
-            .filter(Boolean)
-            .join('/');
-          const label = detailParts ? `${baseName} (${detailParts})` : baseName;
-          const qty = Math.max(1, Number(it.quantity) || 1);
-          const unitPrice = Math.max(0, Number(it.unitPrice) || 0);
-          return {
-            name: label.slice(0, 160),
-            sku: '',
-            qty,
-            unitPrice,
-            total: Math.round(qty * unitPrice * 100) / 100,
-          };
-        });
-      } else {
-        const qty = Math.max(1, Number(incoming.quantity) || 1);
-        const rawGross =
-          Number(incoming.amountToCollect) || Number(incoming.totalSpent) || 0;
-        const deliv = Math.max(0, Number(incoming.deliveryCharge) || 0);
-        const netTotal = Math.max(
-          0,
-          Number(incoming.unitPrice) > 0
-            ? Math.round(Number(incoming.unitPrice) * qty * 100) / 100
-            : Math.max(0, Math.round((rawGross - deliv) * 100) / 100)
-        );
-        const unitPrice = Math.round((netTotal / qty) * 100) / 100;
-        const fallbackName =
-          incoming.orderDetails?.trim() ||
-          incoming.productName?.trim() ||
-          (incoming.serialNumber ? `Order #${incoming.serialNumber}` : 'Customer Order');
-        nextItems = [
-          {
-            name: fallbackName.slice(0, 160),
-            sku: incoming.merchantOrderId || '',
-            qty,
-            unitPrice,
-            total: Math.round(qty * unitPrice * 100) / 100,
-          },
-        ];
-      }
-
-      const nextDeliveryCharge =
-        incoming.deliveryCharge !== undefined
-          ? Math.max(0, Number(incoming.deliveryCharge) || 0)
-          : incomingParcel?.deliveryFee !== undefined
-          ? Math.max(0, Number(incomingParcel.deliveryFee) || 0)
-          : prev.deliveryCharge;
-
-      const subtotalGuess = nextItems.reduce((sum, it) => sum + it.total, 0);
-      const roughTotal = Math.max(
-        0,
-        subtotalGuess + nextDeliveryCharge - prev.discountAmount
-      );
-      const normalizedIncomingStatus = normalizeCustomerOrderStatus(incoming.orderStatus);
-      const hasPaidOrDueMeta =
-        incoming.paidAmount !== undefined ||
-        incoming.dueAmount !== undefined ||
-        normalizedIncomingStatus === 'paid_delivered' ||
-        normalizedIncomingStatus === 'due';
-      const resolvedIncomingPaid = hasPaidOrDueMeta
-        ? incoming.paidAmount !== undefined
-          ? Math.max(0, Number(incoming.paidAmount) || 0)
-          : normalizedIncomingStatus === 'paid_delivered'
-          ? roughTotal
-          : 0
-        : 0;
-
-      const totals = computeTotals(
-        nextItems,
-        nextDeliveryCharge,
-        prev.discountAmount,
-        prev.vatPercent,
-        resolvedIncomingPaid
-      );
-      const mappedPayment: ReceiptPaymentMethod =
-        incoming.numberOption === 'bKash' ||
-        incoming.numberOption === 'Nagad' ||
-        incoming.numberOption === 'Rocket'
-          ? incoming.numberOption
-          : resolvedIncomingPaid >= totals.grandTotal && totals.grandTotal > 0
-          ? 'Cash'
-          : 'Cash on Delivery';
-
-      const district = (incoming.district || 'Dhaka').trim() || 'Dhaka';
-      const isDhaka =
-        district.toLowerCase() === 'dhaka' || district.toLowerCase() === 'savar';
-      const totalQty =
-        incomingParcel?.itemQuantity ||
-        nextItems.reduce((sum, it) => sum + (Number(it.qty) || 1), 0) ||
-        1;
-      const courierLabel = incomingParcel
-        ? COURIER_PROVIDER_LABELS[incomingParcel.courierProvider || 'pathao'] ||
-          'Pathao Courier'
-        : prev.courierName || 'Pathao Courier';
-
-      const cleanPhone = incoming.phone
-        ? isValidBdPhone(incoming.phone)
-          ? normalizeBdPhone(incoming.phone)
-          : incoming.phone.trim()
-        : '';
-
-      return {
-        ...prev,
-        receiptNumber: incoming.serialNumber
-          ? `SL-${String(incoming.serialNumber).padStart(4, '0')}`
-          : generateReceiptNumber(),
-        customerName: incoming.name || 'Customer',
-        customerPhone: cleanPhone,
-        customerEmail: incoming.email || '',
-        customerDistrict: district,
-        customerAddress: incoming.address || '',
-        deliveryZone: isDhaka ? 'inside_dhaka' : 'outside_dhaka',
-        courierName: courierLabel || 'Pathao Courier',
-        paymentMethod: mappedPayment,
-        deliveryCharge: nextDeliveryCharge,
-        paidAmount: resolvedIncomingPaid,
-        items: nextItems,
-        subtotal: totals.subtotal,
-        vatAmount: totals.vatAmount,
-        grandTotal: totals.grandTotal,
-        dueAmount: totals.dueAmount,
-        status:
-          totals.dueAmount <= 0.001 && totals.grandTotal > 0
-            ? 'paid'
-            : resolvedIncomingPaid > 0
-            ? 'partial'
-            : 'cod',
-        pathaoConsignmentId: incomingParcel?.consignmentId || '',
-        pathaoOrderId:
-          incomingParcel?.merchantOrderId ||
-          incoming.merchantOrderId ||
-          (incoming.serialNumber ? `SL-${incoming.serialNumber}` : ''),
-        recipientZone:
-          incoming.zone ||
-          (incomingParcel?.zoneId ? `Zone ${incomingParcel.zoneId}` : ''),
-        recipientArea:
-          incoming.area ||
-          (incomingParcel?.areaId ? `Area ${incomingParcel.areaId}` : ''),
-        itemQuantity: totalQty,
-        itemWeight: incomingParcel?.itemWeight || incoming.itemWeight || 0.5,
-      };
-    });
+    setDraft((prev) =>
+      buildReceiptDraftFromCustomerOrder(incoming, incomingParcel, prev, {
+        preserveDiscountAndVat: true,
+      })
+    );
     setActiveTab('customer');
     setFeedback({
       type: 'success',
@@ -745,99 +542,12 @@ export const ReceiptsPage: React.FC = () => {
     if (!custId) return;
     const cust = customers.find((c) => c.id === custId);
     if (!cust) return;
-    const isDhaka =
-      cust.district.toLowerCase() === 'dhaka' || cust.district.toLowerCase() === 'savar';
-    const zone: DeliveryZone = isDhaka ? 'inside_dhaka' : 'outside_dhaka';
-    const charge =
-      cust.deliveryCharge !== undefined ? Math.max(0, Number(cust.deliveryCharge) || 0) : 0;
-
-    const custPhone11 = toLocalBdPhone11(cust.phone);
-    const matchedParcel =
-      parcels.find((p) => p.customerId === cust.id && Boolean(p.consignmentId)) ||
-      (custPhone11
-        ? parcels.find(
-            (p) =>
-              toLocalBdPhone11(p.recipientPhone) === custPhone11 && Boolean(p.consignmentId)
-          )
-        : undefined) ||
-      parcels.find((p) => p.customerId === cust.id) ||
-      (custPhone11
-        ? parcels.find((p) => toLocalBdPhone11(p.recipientPhone) === custPhone11)
-        : undefined) ||
-      null;
-
-    const parsedAddr = parseBdAddressDetails(cust.address || '');
-    const custItems = getCustomerOrderItems(cust);
-    let mappedItems: ReceiptLineItem[];
-    if (custItems.length > 0) {
-      mappedItems = custItems.map((it) => {
-        const label = it.productSize?.trim()
-          ? `${it.productName?.trim() || 'Product'} (${it.productSize.trim()})`
-          : it.productName?.trim() || 'Product';
-        const qty = Math.max(1, it.quantity || 1);
-        const unitPrice = Math.max(0, it.unitPrice || 0);
-        return {
-          name: label.slice(0, 160),
-          sku: '',
-          qty,
-          unitPrice,
-          total: Math.round(qty * unitPrice * 100) / 100,
-        };
-      });
-    } else {
-      const qty = Math.max(1, Number(cust.quantity) || 1);
-      const rawGross = Number(cust.amountToCollect) || Number(cust.totalSpent) || 0;
-      const netTotal = Math.max(
-        0,
-        Number(cust.unitPrice) > 0
-          ? Math.round(Number(cust.unitPrice) * qty * 100) / 100
-          : Math.max(0, Math.round((rawGross - charge) * 100) / 100)
-      );
-      const unitPrice = Math.round((netTotal / qty) * 100) / 100;
-      mappedItems = [
-        {
-          name: (cust.orderDetails?.trim() || cust.productName?.trim() || 'Customer Order').slice(
-            0,
-            160
-          ),
-          sku: cust.merchantOrderId || '',
-          qty,
-          unitPrice,
-          total: Math.round(qty * unitPrice * 100) / 100,
-        },
-      ];
-    }
-
-    const totalQty = mappedItems.reduce((sum, it) => sum + (Number(it.qty) || 1), 0) || 1;
-    const paid = cust.paidAmount !== undefined ? Math.max(0, Number(cust.paidAmount) || 0) : 0;
-
-    updateDraftWithTotals((prev) => ({
-      ...prev,
-      receiptNumber: cust.serialNumber
-        ? `SL-${String(cust.serialNumber).padStart(4, '0')}`
-        : prev.receiptNumber,
-      customerName: cust.name,
-      customerPhone: cust.phone,
-      customerEmail: cust.email,
-      customerDistrict: cust.district || parsedAddr.district || 'Dhaka',
-      customerAddress: cust.address,
-      deliveryZone: zone,
-      deliveryCharge: charge,
-      paidAmount: paid,
-      items: mappedItems,
-      pathaoConsignmentId: matchedParcel?.consignmentId || '',
-      pathaoOrderId:
-        matchedParcel?.merchantOrderId ||
-        cust.merchantOrderId ||
-        (cust.serialNumber ? `SL-${cust.serialNumber}` : prev.pathaoOrderId),
-      recipientZone: cust.zone || parsedAddr.zone || '',
-      recipientArea: cust.area || parsedAddr.area || '',
-      itemQuantity: matchedParcel?.itemQuantity || totalQty,
-      itemWeight: matchedParcel?.itemWeight || cust.itemWeight || prev.itemWeight || 0.5,
-      courierName: matchedParcel?.courierProvider
-        ? COURIER_PROVIDER_LABELS[matchedParcel.courierProvider] || prev.courierName
-        : prev.courierName,
-    }));
+    const matchedParcel = findMatchingParcelForCustomer(cust, parcels);
+    setDraft((prev) =>
+      buildReceiptDraftFromCustomerOrder(cust, matchedParcel, prev, {
+        preserveDiscountAndVat: true,
+      })
+    );
   };
 
   const handleDeliveryZoneChange = (zone: DeliveryZone) => {
@@ -1288,29 +998,7 @@ export const ReceiptsPage: React.FC = () => {
   };
 
   const handlePrint = () => {
-    let pageRule = '@page { size: A4 portrait; margin: 8mm; }';
-    switch (draft.paperStyle) {
-      case 'sticker_2x3':
-        pageRule = '@page { size: 50.8mm 76.2mm; margin: 0; }';
-        break;
-      case 'sticker_3x2':
-        pageRule = '@page { size: 76.2mm 50.8mm; margin: 0; }';
-        break;
-      case 'sticker_4x6':
-        pageRule = '@page { size: 101.6mm 152.4mm; margin: 0; }';
-        break;
-      case 'pos_thermal':
-        pageRule = '@page { size: 80mm auto; margin: 2mm; }';
-        break;
-      case 'thermal_58mm':
-        pageRule = '@page { size: 58mm auto; margin: 2mm; }';
-        break;
-      case 'a5_half':
-        pageRule = '@page { size: A5 portrait; margin: 6mm; }';
-        break;
-      default:
-        pageRule = '@page { size: A4 portrait; margin: 8mm; }';
-    }
+    const pageRule = getPrintPageRuleForPaperStyle(draft.paperStyle, 'per_page');
     let styleEl = document.getElementById('ektally-print-page-style') as HTMLStyleElement | null;
     if (!styleEl) {
       styleEl = document.createElement('style');
@@ -1456,45 +1144,56 @@ export const ReceiptsPage: React.FC = () => {
     <DashboardShell
       businessName={activeBusiness?.name || settings?.businessName || 'EkTally'}
       headerAction={
-        <div className="flex flex-wrap items-center gap-2">
+        studioMode === 'single' ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              className="flex-1 min-w-[90px] md:flex-none min-h-[40px] md:min-h-0"
+              onClick={handlePrint}
+              disabled={downloadingPng || downloadingPdf}
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>{t.receipts.print}</span>
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              className="flex-1 min-w-[82px] md:flex-none min-h-[40px] md:min-h-0"
+              onClick={handleDownloadPng}
+              disabled={downloadingPng || downloadingPdf}
+            >
+              {downloadingPng ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5 text-[#4ade80]" />
+              )}
+              <span>PNG</span>
+            </Button>
+            <Button
+              size="sm"
+              className="flex-1 min-w-[130px] md:flex-none min-h-[40px] md:min-h-0"
+              onClick={handleDownloadPdf}
+              disabled={downloadingPdf || downloadingPng}
+            >
+              {downloadingPdf ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <FileDown className="w-3.5 h-3.5" />
+              )}
+              <span>{t.receipts.downloadPdf}</span>
+            </Button>
+          </div>
+        ) : (
           <Button
+            type="button"
             variant="secondary"
             size="sm"
-            className="flex-1 min-w-[90px] md:flex-none min-h-[40px] md:min-h-0"
-            onClick={handlePrint}
-            disabled={downloadingPng || downloadingPdf}
+            onClick={() => setStudioMode('single')}
           >
-            <Printer className="w-3.5 h-3.5" />
-            <span>{t.receipts.print}</span>
+            Back to Single Studio
           </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            className="flex-1 min-w-[82px] md:flex-none min-h-[40px] md:min-h-0"
-            onClick={handleDownloadPng}
-            disabled={downloadingPng || downloadingPdf}
-          >
-            {downloadingPng ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Download className="w-3.5 h-3.5 text-[#4ade80]" />
-            )}
-            <span>PNG</span>
-          </Button>
-          <Button
-            size="sm"
-            className="flex-1 min-w-[130px] md:flex-none min-h-[40px] md:min-h-0"
-            onClick={handleDownloadPdf}
-            disabled={downloadingPdf || downloadingPng}
-          >
-            {downloadingPdf ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <FileDown className="w-3.5 h-3.5" />
-            )}
-            <span>{t.receipts.downloadPdf}</span>
-          </Button>
-        </div>
+        )
       }
     >
       <div className="max-w-7xl mx-auto p-4 sm:p-6 lg:px-8 space-y-5 sm:space-y-6">
@@ -1505,32 +1204,63 @@ export const ReceiptsPage: React.FC = () => {
               BD Receipt &amp; Memo Studio
             </h2>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Customize logo size &amp; position, header background, memo title, typography, BD delivery, and export PDF or PNG.
+              Customize logo size &amp; position, header background, memo title, typography, BD delivery, and print single or bulk stickers.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto [&>button]:flex-1 sm:[&>button]:flex-none">
-            <Button
-              variant="secondary"
-              size="sm"
-              className="min-h-[40px] sm:min-h-0"
-              onClick={handleNewReceipt}
-            >
-              <FilePlus2 className="w-3.5 h-3.5" />
-              {t.receipts.newBlankReceipt}
-            </Button>
-            <Button
-              size="sm"
-              className="min-h-[40px] sm:min-h-0"
-              onClick={handleSaveReceipt}
-              disabled={savingReceipt}
-            >
-              {savingReceipt ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Save className="w-3.5 h-3.5" />
-              )}
-              {editingReceipt ? 'Update Saved' : 'Save Receipt'}
-            </Button>
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <div className="inline-flex rounded-lg border border-[#27272a] bg-[#09090b] p-0.5">
+              <button
+                type="button"
+                onClick={() => setStudioMode('single')}
+                className={cn(
+                  'px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer transition-colors',
+                  studioMode === 'single'
+                    ? 'bg-[#22c55e]/15 text-[#4ade80]'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                )}
+              >
+                Single Studio
+              </button>
+              <button
+                type="button"
+                onClick={() => setStudioMode('bulk')}
+                className={cn(
+                  'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer transition-colors',
+                  studioMode === 'bulk'
+                    ? 'bg-[#22c55e]/15 text-[#4ade80]'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                )}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Bulk Stickers ({customers.length})</span>
+              </button>
+            </div>
+            {studioMode === 'single' && (
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="min-h-[40px] sm:min-h-0"
+                  onClick={handleNewReceipt}
+                >
+                  <FilePlus2 className="w-3.5 h-3.5" />
+                  {t.receipts.newBlankReceipt}
+                </Button>
+                <Button
+                  size="sm"
+                  className="min-h-[40px] sm:min-h-0"
+                  onClick={handleSaveReceipt}
+                  disabled={savingReceipt}
+                >
+                  {savingReceipt ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  {editingReceipt ? 'Update Saved' : 'Save Receipt'}
+                </Button>
+              </>
+            )}
           </div>
         </div>
 
@@ -1554,7 +1284,19 @@ export const ReceiptsPage: React.FC = () => {
           </div>
         )}
 
-        {/* Split Studio: Editor + Live Preview */}
+        {studioMode === 'bulk' ? (
+          <BulkStickerPanel
+            user={user}
+            mode={mode}
+            activeBusinessId={activeBusinessId}
+            customers={customers}
+            parcels={parcels}
+            brandBaseDraft={draft}
+            initialCustomerIds={incomingBulkCustomerIds}
+            initialParcelsByCustomer={incomingBulkParcels}
+            onNotify={setFeedback}
+          />
+        ) : (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 sm:gap-6 items-start">
           {/* Editor Column */}
           <Card className="xl:col-span-5 p-4 sm:p-5 space-y-4 no-print">
@@ -3062,6 +2804,7 @@ export const ReceiptsPage: React.FC = () => {
             </div>
           </div>
         </div>
+        )}
 
         {/* Saved Receipts History */}
         <Card className="overflow-hidden no-print">

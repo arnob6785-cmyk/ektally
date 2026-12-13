@@ -32,7 +32,7 @@ import {
   PathaoStoreOption,
   PathaoZoneOption,
 } from '../../lib/api/db';
-import { parseBdAddressDetails } from '../../lib/bdLocations';
+import { BD_ZONES_BY_DISTRICT, parseBdAddressDetails } from '../../lib/bdLocations';
 import { evaluatePhoneCourierGate } from '../../lib/businessCalc';
 import { pathaoParcelSchema } from '../../lib/validators/schemas';
 import {
@@ -134,7 +134,8 @@ interface PendingRouteHint {
 function matchZoneFromList(
   zoneList: PathaoZoneOption[],
   pending: PendingRouteHint | null,
-  fallbackAddress: string
+  fallbackAddress: string,
+  districtName?: string
 ): PathaoZoneOption | undefined {
   if (zoneList.length === 0) return undefined;
   if (pending?.zoneId && pending.zoneId > 0) {
@@ -142,10 +143,24 @@ function matchZoneFromList(
     if (byId) return byId;
   }
 
-  const zoneCands = [
-    ...splitRoutingCandidates(pending?.zoneName),
-    ...splitRoutingCandidates(pending?.areaName),
-  ];
+  const catalogEntries = districtName ? BD_ZONES_BY_DISTRICT[districtName] || [] : [];
+  const aliasCands: string[] = [];
+  if (pending?.zoneName) {
+    const matchedCat = catalogEntries.find(
+      (entry) => entry.zone.toLowerCase() === pending.zoneName!.toLowerCase()
+    );
+    if (matchedCat) {
+      aliasCands.push(matchedCat.zone, ...matchedCat.aliases);
+    }
+  }
+
+  const zoneCands = Array.from(
+    new Set([
+      ...splitRoutingCandidates(pending?.zoneName),
+      ...splitRoutingCandidates(pending?.areaName),
+      ...aliasCands.map((a) => normalizeRoutingToken(a)).filter((a) => a.length >= 2),
+    ])
+  );
   for (const cand of zoneCands) {
     const exact = zoneList.find((z) => normalizeRoutingToken(z.zone_name) === cand);
     if (exact) return exact;
@@ -164,6 +179,15 @@ function matchZoneFromList(
     for (const z of sorted) {
       const zn = normalizeRoutingToken(z.zone_name);
       if (containsRoutingPhrase(addrNorm, zn)) return z;
+    }
+    for (const z of sorted) {
+      const zn = normalizeRoutingToken(z.zone_name);
+      const tokens = zn
+        .split(' ')
+        .filter((w) => w.length >= 3 && !['zone', 'sadar', 'upazila', 'thana', 'city', 'and', 'road', 'sector'].includes(w));
+      if (tokens.some((tok) => containsRoutingPhrase(addrNorm, tok))) {
+        return z;
+      }
     }
   }
   return undefined;
@@ -276,10 +300,14 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
   const autoDetectRanForOpenRef = useRef(false);
   const actualCostEditedManuallyRef = useRef(false);
   const customerDeliveryEditedManuallyRef = useRef(false);
+  const hadInitialCustomerDeliveryRef = useRef(false);
   const baseCollectWithoutDeliveryRef = useRef(0);
   const addressDebounceRef = useRef<number | null>(null);
   const detectSeqRef = useRef(0);
   const pricePlanSeqRef = useRef(0);
+  const zonesByCityRef = useRef<Record<string, PathaoZoneOption[]>>({});
+  const areasByZoneRef = useRef<Record<string, PathaoAreaOption[]>>({});
+  const suppressDistrictResetRef = useRef(false);
 
   const selectedIntegration = useMemo(
     () => activeIntegrations.find((i) => i.id === selectedIntegrationId) || null,
@@ -334,6 +362,7 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       setActualDeliveryCost(initialFee > 0 ? String(initialFee) : '');
       actualCostEditedManuallyRef.current = initialFee > 0;
       customerDeliveryEditedManuallyRef.current = false;
+      hadInitialCustomerDeliveryRef.current = false;
       baseCollectWithoutDeliveryRef.current = parcelCod;
       setItemDescription(editingParcel.itemDescription || '');
       setSpecialInstruction(editingParcel.specialInstruction || '');
@@ -384,13 +413,14 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
         customer.itemWeight && customer.itemWeight > 0 ? String(customer.itemWeight) : '0.5'
       );
       setAmountToCollect(String(Math.max(0, computedTotal)));
-      setCustomerDeliveryCharge(String(custDelivery));
+      setCustomerDeliveryCharge(custDelivery > 0 ? String(custDelivery) : '');
       const hasExistingActual =
         customer.actualDeliveryCharge !== undefined &&
         customer.actualDeliveryCharge !== null &&
         !Number.isNaN(Number(customer.actualDeliveryCharge));
       setActualDeliveryCost(hasExistingActual ? String(customer.actualDeliveryCharge) : '');
       actualCostEditedManuallyRef.current = hasExistingActual;
+      hadInitialCustomerDeliveryRef.current = custDelivery > 0;
       customerDeliveryEditedManuallyRef.current = custDelivery > 0;
       setItemDescription(composedDesc);
       setSpecialInstruction((customer.notes || '').slice(0, 300));
@@ -423,6 +453,7 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       setCustomerDeliveryCharge('');
       setActualDeliveryCost('');
       actualCostEditedManuallyRef.current = false;
+      hadInitialCustomerDeliveryRef.current = false;
       customerDeliveryEditedManuallyRef.current = false;
       setItemDescription((prefillParcelSeed.itemDescription || '').slice(0, 300));
       setSpecialInstruction('');
@@ -446,6 +477,7 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       setCustomerDeliveryCharge('');
       setActualDeliveryCost('');
       actualCostEditedManuallyRef.current = false;
+      hadInitialCustomerDeliveryRef.current = false;
       customerDeliveryEditedManuallyRef.current = false;
       setItemDescription('');
       setSpecialInstruction('');
@@ -540,9 +572,13 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
     user.email,
   ]);
 
-  // Auto-match Pathao city when user changes District in the modal (preserve saved city/zone on edit)
+  // Auto-match Pathao city when user changes District in the modal (preserve saved city/zone on edit or auto-detect)
   useEffect(() => {
     if (!open || activeProvider !== 'pathao' || cities.length === 0) return;
+    if (suppressDistrictResetRef.current) {
+      suppressDistrictResetRef.current = false;
+      return;
+    }
     if (editingParcel && Number(cityId) > 0 && Number(cityId) === (editingParcel.cityId || 0)) {
       return;
     }
@@ -562,6 +598,11 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       setAreas([]);
       return;
     }
+    const cachedZones = zonesByCityRef.current[String(numericCity)];
+    if (cachedZones && cachedZones.length > 0) {
+      setZones(cachedZones);
+      return;
+    }
     let active = true;
     dbService
       .fetchPathaoZones(numericCity, {
@@ -572,10 +613,11 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       })
       .then((zoneList) => {
         if (!active) return;
+        zonesByCityRef.current[String(numericCity)] = zoneList;
         setZones(zoneList);
         const pending = pendingDetectedRouteRef.current;
-        if (pending) {
-          const matchedZone = matchZoneFromList(zoneList, pending, recipientAddress);
+        if (pending && Number(zoneId) <= 0) {
+          const matchedZone = matchZoneFromList(zoneList, pending, recipientAddress, recipientDistrict);
           if (matchedZone) {
             setZoneId(String(matchedZone.zone_id));
             pending.zoneId = undefined;
@@ -607,6 +649,11 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       setAreas([]);
       return;
     }
+    const cachedAreas = areasByZoneRef.current[String(numericZone)];
+    if (cachedAreas && cachedAreas.length > 0) {
+      setAreas(cachedAreas);
+      return;
+    }
     let active = true;
     dbService
       .fetchPathaoAreas(numericZone, {
@@ -617,14 +664,14 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       })
       .then((areaList) => {
         if (!active) return;
+        areasByZoneRef.current[String(numericZone)] = areaList;
         setAreas(areaList);
         const pending = pendingDetectedRouteRef.current;
-        if (pending) {
+        if (pending && Number(areaId) <= 0) {
           const matchedArea = matchAreaFromList(areaList, pending, recipientAddress);
           if (matchedArea) {
             setAreaId(String(matchedArea.area_id));
           }
-          pendingDetectedRouteRef.current = null;
         }
       })
       .catch(() => {
@@ -704,13 +751,21 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
           if (!actualCostEditedManuallyRef.current && quote.totalFee > 0) {
             setActualDeliveryCost(String(quote.totalFee));
           }
+          const initialCustomerFee = Math.round(quote.price > 0 ? quote.price : quote.totalFee);
           if (
-            !customer &&
             !customerDeliveryEditedManuallyRef.current &&
+            (!customer || !hadInitialCustomerDeliveryRef.current) &&
             (!customerDeliveryCharge || customerDeliveryCharge === '0') &&
-            quote.price > 0
+            initialCustomerFee > 0
           ) {
-            setCustomerDeliveryCharge(String(quote.price));
+            setCustomerDeliveryCharge(String(initialCustomerFee));
+            if (customer || prefillParcelSeed) {
+              const nextCod = Math.max(
+                0,
+                Math.round(baseCollectWithoutDeliveryRef.current + initialCustomerFee)
+              );
+              setAmountToCollect(String(nextCod));
+            }
           }
         })
         .catch(() => {
@@ -947,24 +1002,27 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
 
     const seq = ++detectSeqRef.current;
     setDetectingAddress(true);
+    const merchantCtx = {
+      userId: user.uid,
+      userEmail: user.email,
+      businessId: targetBusinessId,
+      integrationId: selectedIntegrationId || undefined,
+    };
+
     try {
       const local = parseBdAddressDetails(cleaned);
       const remote = await dbService
-        .parseAddressLocation(cleaned, {
-          userId: user.uid,
-          userEmail: user.email,
-          businessId: targetBusinessId,
-          integrationId: selectedIntegrationId || undefined,
-        })
+        .parseAddressLocation(cleaned, merchantCtx)
         .catch(() => null);
 
       if (seq !== detectSeqRef.current) return;
 
-      const finalDistrict = remote?.district || local.district;
-      const finalZoneName = remote?.zone || local.zone;
-      const finalAreaName = remote?.area || local.area;
+      const finalDistrict = remote?.district || local.district || recipientDistrict || '';
+      const finalZoneName = remote?.zone || local.zone || customer?.zone || null;
+      const finalAreaName = remote?.area || local.area || customer?.area || null;
 
-      if (finalDistrict) {
+      if (finalDistrict && finalDistrict !== recipientDistrict) {
+        suppressDistrictResetRef.current = true;
         setRecipientDistrict(finalDistrict);
       }
 
@@ -976,36 +1034,62 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       };
       pendingDetectedRouteRef.current = routeHint;
 
-      let targetCityId = remote?.cityId && remote.cityId > 0 ? remote.cityId : 0;
-      if (!targetCityId && finalDistrict && cities.length > 0) {
-        targetCityId = findMatchingCityId(finalDistrict, cities);
+      let cityList = cities;
+      if (cityList.length === 0 && activeProvider === 'pathao' && serverStatus?.configured) {
+        cityList = await dbService.fetchPathaoCities(merchantCtx).catch(() => []);
+        if (seq !== detectSeqRef.current) return;
+        if (cityList.length > 0) setCities(cityList);
       }
 
-      if (targetCityId > 0) {
-        if (String(targetCityId) === cityId && zones.length > 0) {
-          const mz = matchZoneFromList(zones, routeHint, cleaned);
-          if (mz) {
-            routeHint.zoneId = undefined;
-            routeHint.zoneName = undefined;
-            if (String(mz.zone_id) === zoneId) {
-              if (areas.length > 0) {
-                const ma = matchAreaFromList(areas, routeHint, cleaned);
-                if (ma) setAreaId(String(ma.area_id));
-                pendingDetectedRouteRef.current = null;
-              }
-            } else {
-              setZoneId(String(mz.zone_id));
-              setAreaId('0');
-            }
+      let targetCityId = remote?.cityId && remote.cityId > 0 ? remote.cityId : 0;
+      if (!targetCityId && finalDistrict && cityList.length > 0) {
+        targetCityId = findMatchingCityId(finalDistrict, cityList);
+      }
+
+      let resolvedZoneName = finalZoneName;
+      let resolvedAreaName = finalAreaName;
+
+      if (targetCityId > 0 && activeProvider === 'pathao' && serverStatus?.configured) {
+        setCityId(String(targetCityId));
+        const cityKey = String(targetCityId);
+        let cityZones = zonesByCityRef.current[cityKey];
+        if (!cityZones || cityZones.length === 0) {
+          cityZones = await dbService.fetchPathaoZones(targetCityId, merchantCtx).catch(() => []);
+          if (seq !== detectSeqRef.current) return;
+          zonesByCityRef.current[cityKey] = cityZones;
+        }
+        setZones(cityZones);
+
+        const mz = matchZoneFromList(cityZones, routeHint, cleaned, finalDistrict);
+        if (mz) {
+          setZoneId(String(mz.zone_id));
+          resolvedZoneName = mz.zone_name;
+
+          const zoneKey = String(mz.zone_id);
+          let zoneAreas = areasByZoneRef.current[zoneKey];
+          if (!zoneAreas || zoneAreas.length === 0) {
+            zoneAreas = await dbService.fetchPathaoAreas(mz.zone_id, merchantCtx).catch(() => []);
+            if (seq !== detectSeqRef.current) return;
+            areasByZoneRef.current[zoneKey] = zoneAreas;
           }
+          setAreas(zoneAreas);
+
+          const ma = matchAreaFromList(zoneAreas, routeHint, cleaned);
+          if (ma) {
+            setAreaId(String(ma.area_id));
+            resolvedAreaName = ma.area_name;
+          } else {
+            setAreaId('0');
+          }
+          pendingDetectedRouteRef.current = null;
         } else {
-          setCityId(String(targetCityId));
           setZoneId('0');
           setAreaId('0');
+          setAreas([]);
         }
       }
 
-      const noteParts = [finalDistrict, finalZoneName, finalAreaName].filter(Boolean);
+      const noteParts = [finalDistrict, resolvedZoneName, resolvedAreaName].filter(Boolean);
       if (noteParts.length > 0) {
         setAddressDetectNote(
           `${remote?.source === 'pathao' ? 'Detected via Pathao' : 'Detected'}: ${noteParts.join(' → ')}`

@@ -16,6 +16,8 @@ import {
   PackageCheck,
   PhoneMissed,
   Plus,
+  Printer,
+  RefreshCw,
   RotateCcw,
   Search,
   Send,
@@ -44,6 +46,11 @@ import {
   PathaoStoreOption,
 } from '../lib/api/db';
 import { evaluatePhoneCourierGate } from '../lib/businessCalc';
+import {
+  openPathaoSyncModal,
+  syncTrackableForBusiness,
+  usePathaoSyncStore,
+} from '../lib/pathaoSyncStore';
 import { pathaoParcelSchema } from '../lib/validators/schemas';
 import {
   COURIER_PROVIDER_LABELS,
@@ -150,12 +157,13 @@ function classifyBatchSafetyCategory(
 export const CustomersPage: React.FC = () => {
   const { user } = useAuth();
   const { t } = useLanguage();
-  const { activeBusiness, matchesBusiness } = useMode();
+  const { activeBusiness, activeBusinessId, matchesBusiness } = useMode();
   const { customers, loading } = useCustomers(user, Boolean(user));
   const { parcels } = usePathaoParcels(user, Boolean(user));
   const { products } = useProducts(user, Boolean(user));
   const { settings } = useSettings(user, Boolean(user));
   const { integrations } = useCourierIntegrations(user, Boolean(user));
+  const pathaoSync = usePathaoSyncStore();
   const navigate = useNavigate();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -1362,6 +1370,30 @@ export const CustomersPage: React.FC = () => {
                 <Truck className="w-3.5 h-3.5 shrink-0" />
                 <span>Send to Pathao ({selectedCustomers.length})</span>
               </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                className="flex-1 sm:flex-none min-h-[40px] md:min-h-0"
+                onClick={() => {
+                  const parcelsByCustomer: Record<string, PathaoParcel | null> = {};
+                  for (const cust of selectedCustomers) {
+                    const p = latestParcelByCustomer[cust.id];
+                    parcelsByCustomer[cust.id] = p ? stripNonCloneable(p) : null;
+                  }
+                  navigate('/receipts', {
+                    state: {
+                      bulkCustomers: selectedCustomers.map((cust) =>
+                        stripNonCloneable(cust)
+                      ),
+                      parcelsByCustomer,
+                    },
+                  });
+                }}
+              >
+                <Printer className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80] shrink-0" />
+                <span>Bulk Stickers ({selectedCustomers.length})</span>
+              </Button>
               {confirmBulkDelete ? (
                 <div className="inline-flex items-center gap-1.5 px-2.5 min-h-[36px] rounded-lg bg-red-50 dark:bg-red-500/10 border border-red-300 dark:border-red-500/40 text-xs">
                   <button
@@ -1454,6 +1486,30 @@ export const CustomersPage: React.FC = () => {
             variant="secondary"
             size="sm"
             className="flex-1 sm:flex-none min-h-[40px] md:min-h-0"
+            disabled={!user || pathaoSync.syncing}
+            onClick={() => {
+              if (!user) return;
+              void syncTrackableForBusiness(user, activeBusinessId, parcels, customers, {
+                forceRefresh: true,
+                maxUncached: 25,
+              });
+              openPathaoSyncModal();
+            }}
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80] shrink-0 ${
+                pathaoSync.syncing ? 'animate-spin' : ''
+              }`}
+            />
+            <span>
+              Sync Pathao{pathaoSync.suggestions.length > 0 ? ` (${pathaoSync.suggestions.length})` : ''}
+            </span>
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            className="flex-1 sm:flex-none min-h-[40px] md:min-h-0"
             onClick={() => setCsvImportModalOpen(true)}
           >
             <Upload className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80] shrink-0" />
@@ -1513,6 +1569,25 @@ export const CustomersPage: React.FC = () => {
                 {t.common.close}
               </button>
             </div>
+          </div>
+        )}
+        {pathaoSync.suggestions.length > 0 && (
+          <div className="rounded-xl border border-[#22c55e]/40 bg-[#22c55e]/10 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-emerald-800 dark:text-[#4ade80] min-w-0">
+              <Truck className="w-4 h-4 shrink-0" />
+              <span className="font-medium">
+                {pathaoSync.suggestions.length} trackable order
+                {pathaoSync.suggestions.length === 1 ? ' has' : 's have'} live Pathao status or delivery cost updates.
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              onClick={openPathaoSyncModal}
+              className="shrink-0"
+            >
+              Select &amp; Update Orders ({pathaoSync.suggestions.length})
+            </Button>
           </div>
         )}
 
@@ -1915,6 +1990,29 @@ export const CustomersPage: React.FC = () => {
                 >
                   <Truck className="w-3.5 h-3.5" />
                   <span>Send to Pathao ({selectedCustomers.length})</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    const parcelsByCustomer: Record<string, PathaoParcel | null> = {};
+                    for (const cust of selectedCustomers) {
+                      const p = latestParcelByCustomer[cust.id];
+                      parcelsByCustomer[cust.id] = p ? stripNonCloneable(p) : null;
+                    }
+                    navigate('/receipts', {
+                      state: {
+                        bulkCustomers: selectedCustomers.map((cust) =>
+                          stripNonCloneable(cust)
+                        ),
+                        parcelsByCustomer,
+                      },
+                    });
+                  }}
+                >
+                  <Printer className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+                  <span>Bulk Stickers / Receipts ({selectedCustomers.length})</span>
                 </Button>
                 <Button
                   type="button"

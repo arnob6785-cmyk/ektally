@@ -8,6 +8,244 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
+// src/lib/pathaoStatus.ts
+var pathaoStatus_exports = {};
+__export(pathaoStatus_exports, {
+  isCustomerStatusTrackable: () => isCustomerStatusTrackable,
+  mapPathaoStatusToCustomerStatus: () => mapPathaoStatusToCustomerStatus,
+  parsePathaoOrderBillingPayload: () => parsePathaoOrderBillingPayload,
+  parsePathaoPricePlanPayload: () => parsePathaoPricePlanPayload
+});
+function round2(n) {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
+function toNum(val) {
+  if (val === null || val === void 0 || val === "") return 0;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : 0;
+}
+function firstPositive(...vals) {
+  for (const v of vals) {
+    const n = toNum(v);
+    if (n > 0) return round2(n);
+  }
+  return 0;
+}
+function firstNonNegative(...vals) {
+  for (const v of vals) {
+    if (v === null || v === void 0 || v === "") continue;
+    const n = Number(v);
+    if (Number.isFinite(n) && n >= 0) return round2(n);
+  }
+  return 0;
+}
+function isCustomerStatusTrackable(orderStatus) {
+  const norm = String(orderStatus || "pending").trim().toLowerCase();
+  if (!norm) return true;
+  return !FINAL_CUSTOMER_STATUSES.has(norm);
+}
+function mapPathaoStatusToCustomerStatus(rawStatus, options) {
+  const raw = String(rawStatus || "").trim();
+  if (!raw) return null;
+  const slug = raw.toLowerCase().replace(/[\s-]+/g, "_").replace(/_+/g, "_");
+  const currentStatus = String(options?.currentStatus || "").trim().toLowerCase();
+  const paidAmount = Math.max(0, Number(options?.paidAmount) || 0);
+  if (slug === "delivered" || slug === "delivered_approval_pending" || slug === "payment_invoice_created" || slug === "paid") {
+    return "paid_delivered";
+  }
+  if (slug === "partial_delivery" || slug === "partial_delivered" || slug === "partial_delivery_approval_pending") {
+    return "due";
+  }
+  if (slug === "paid_return" || slug === "paid_returned") {
+    return "paid_return";
+  }
+  if (slug === "return" || slug === "returned" || slug === "return_ongoing" || slug === "return_at_sorting" || slug === "return_in_transit" || slug === "delivery_failed" || slug === "exchange") {
+    if (currentStatus === "paid_return" || paidAmount > 1e-3) {
+      return "paid_return";
+    }
+    return "unpaid_return";
+  }
+  if (slug === "pickup_cancelled" || slug === "cancelled" || slug === "order_cancelled" || slug === "canceled") {
+    return "rejected";
+  }
+  if (slug === "at_the_sorting_hub" || slug === "in_transit" || slug === "received_at_last_mile_hub" || slug === "assigned_for_delivery" || slug === "out_for_delivery" || slug === "transit") {
+    return "sent_to_hub";
+  }
+  if (slug === "pending" || slug === "pickup_requested" || slug === "assigned_for_pickup" || slug === "picked" || slug === "hold" || slug === "on_hold" || slug === "pickup_failed") {
+    return "booked";
+  }
+  return null;
+}
+function parsePathaoOrderBillingPayload(raw, fallbackConsignmentId = "") {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  const rawData = obj.data;
+  const dataLevel = Array.isArray(rawData) ? rawData[0] || obj : rawData && typeof rawData === "object" ? Array.isArray(rawData.data) ? rawData.data[0] || rawData : rawData : obj;
+  const nestedOrder = dataLevel.order && typeof dataLevel.order === "object" ? dataLevel.order : dataLevel;
+  const billingObj = nestedOrder.billing && typeof nestedOrder.billing === "object" ? nestedOrder.billing : dataLevel.billing && typeof dataLevel.billing === "object" ? dataLevel.billing : nestedOrder.fee_details && typeof nestedOrder.fee_details === "object" ? nestedOrder.fee_details : nestedOrder.charges && typeof nestedOrder.charges === "object" ? nestedOrder.charges : nestedOrder;
+  const invoiceObj = nestedOrder.invoice && typeof nestedOrder.invoice === "object" ? nestedOrder.invoice : {};
+  const consignmentId = String(
+    nestedOrder.consignment_id ?? dataLevel.consignment_id ?? obj.consignment_id ?? fallbackConsignmentId
+  ).trim();
+  const orderStatus = String(
+    nestedOrder.order_status ?? nestedOrder.status ?? nestedOrder.order_status_text ?? dataLevel.order_status ?? dataLevel.status ?? "Pending"
+  ).trim();
+  const orderStatusSlug = String(
+    nestedOrder.order_status_slug ?? nestedOrder.status_slug ?? dataLevel.order_status_slug ?? ""
+  ).trim();
+  const deliveryFee = firstPositive(
+    billingObj.delivery_fee,
+    billingObj.delivery_charge,
+    billingObj.order_delivery_fee,
+    billingObj.shipping_fee,
+    billingObj.base_fee,
+    billingObj.price,
+    nestedOrder.delivery_fee,
+    nestedOrder.delivery_charge,
+    nestedOrder.order_delivery_fee,
+    nestedOrder.shipping_fee,
+    invoiceObj.delivery_fee,
+    dataLevel.delivery_fee
+  );
+  const codFee = firstPositive(
+    billingObj.cod_fee,
+    billingObj.cod_charge,
+    billingObj.cash_on_delivery_fee,
+    nestedOrder.cod_fee,
+    nestedOrder.cod_charge,
+    nestedOrder.cash_on_delivery_fee,
+    invoiceObj.cod_fee,
+    dataLevel.cod_fee
+  );
+  const returnFee = firstPositive(
+    billingObj.return_fee,
+    billingObj.return_charge,
+    billingObj.return_delivery_fee,
+    billingObj.reverse_delivery_fee,
+    nestedOrder.return_fee,
+    nestedOrder.return_charge,
+    nestedOrder.return_delivery_fee,
+    nestedOrder.reverse_delivery_fee,
+    invoiceObj.return_fee,
+    dataLevel.return_fee
+  );
+  const additionalCharge = firstPositive(
+    billingObj.additional_charge,
+    billingObj.extra_charge,
+    billingObj.weight_charge,
+    billingObj.extra_weight_charge,
+    nestedOrder.additional_charge,
+    nestedOrder.extra_charge,
+    invoiceObj.additional_charge,
+    dataLevel.additional_charge
+  );
+  const discount = firstPositive(
+    billingObj.discount,
+    billingObj.promo_discount,
+    nestedOrder.discount,
+    nestedOrder.promo_discount,
+    invoiceObj.discount,
+    dataLevel.discount
+  );
+  const explicitTotalFee = firstPositive(
+    billingObj.total_fee,
+    billingObj.total_charge,
+    billingObj.total_delivery_fee,
+    billingObj.total_price,
+    billingObj.billing_amount,
+    billingObj.net_payable,
+    nestedOrder.total_fee,
+    nestedOrder.total_charge,
+    nestedOrder.total_delivery_fee,
+    nestedOrder.total_price,
+    invoiceObj.total_fee,
+    dataLevel.total_fee,
+    dataLevel.total_charge
+  );
+  const forwardWithoutReturn = Math.max(
+    0,
+    round2(deliveryFee + codFee + additionalCharge - discount)
+  );
+  const computedTotalFee = Math.max(
+    0,
+    round2(deliveryFee + codFee + returnFee + additionalCharge - discount)
+  );
+  const totalFee = explicitTotalFee > 0 ? returnFee > 0 && computedTotalFee > explicitTotalFee + 0.5 && Math.abs(explicitTotalFee - forwardWithoutReturn) <= 0.5 ? computedTotalFee : explicitTotalFee : computedTotalFee;
+  const amountToCollect = firstNonNegative(
+    nestedOrder.amount_to_collect,
+    nestedOrder.cod_amount,
+    dataLevel.amount_to_collect
+  );
+  const collectedAmount = firstNonNegative(
+    nestedOrder.collected_amount,
+    nestedOrder.cash_collected,
+    billingObj.collected_amount,
+    dataLevel.collected_amount
+  );
+  const updatedAt = String(
+    nestedOrder.updated_at ?? nestedOrder.updated_date ?? dataLevel.updated_at ?? ""
+  ).trim();
+  const hasBillingBreakdown = deliveryFee > 0 || codFee > 0 || returnFee > 0 || additionalCharge > 0 || totalFee > 0;
+  return {
+    consignmentId,
+    orderStatus: orderStatus || "Pending",
+    orderStatusSlug,
+    deliveryFee,
+    codFee,
+    returnFee,
+    additionalCharge,
+    discount,
+    totalFee,
+    amountToCollect,
+    collectedAmount,
+    updatedAt,
+    hasBillingBreakdown
+  };
+}
+function parsePathaoPricePlanPayload(raw, amountToCollect = 0) {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  const data = obj.data && typeof obj.data === "object" ? obj.data : obj;
+  const basePrice = round2(
+    firstNonNegative(data.price, data.base_price, data.delivery_fee, data.final_price)
+  );
+  const discount = round2(firstNonNegative(data.discount));
+  const promoDiscount = round2(firstNonNegative(data.promo_discount));
+  const additionalCharge = round2(firstNonNegative(data.additional_charge));
+  const finalPrice = round2(firstNonNegative(data.final_price));
+  const deliveryFee = finalPrice > 0 ? finalPrice : Math.max(0, round2(basePrice - discount - promoDiscount + additionalCharge));
+  const price = deliveryFee > 0 ? deliveryFee : basePrice;
+  const codPercentage = Math.max(0, toNum(data.cod_percentage));
+  const codEnabled = data.cod_enabled === void 0 ? codPercentage > 0 : Boolean(data.cod_enabled);
+  const explicitCodFee = firstNonNegative(data.cod_fee, data.cod_charge);
+  const safeCollect = Math.max(0, Number(amountToCollect) || 0);
+  const codFee = explicitCodFee > 0 ? explicitCodFee : codEnabled && codPercentage > 0 && safeCollect > 0 ? round2(safeCollect * codPercentage / 100) : 0;
+  const totalFee = round2(deliveryFee + codFee);
+  return {
+    price,
+    basePrice,
+    discount,
+    promoDiscount,
+    additionalCharge,
+    deliveryFee,
+    codEnabled,
+    codPercentage,
+    codFee,
+    totalFee
+  };
+}
+var FINAL_CUSTOMER_STATUSES;
+var init_pathaoStatus = __esm({
+  "src/lib/pathaoStatus.ts"() {
+    FINAL_CUSTOMER_STATUSES = /* @__PURE__ */ new Set([
+      "paid_delivered",
+      "paid_return",
+      "unpaid_return",
+      "no_call",
+      "received",
+      "rejected"
+    ]);
+  }
+});
+
 // src/lib/bdLocations.ts
 var bdLocations_exports = {};
 __export(bdLocations_exports, {
@@ -64,7 +302,7 @@ function getAreaSuggestionsForZone(district, zone) {
   return match ? match.areas : entries.flatMap((e) => e.areas);
 }
 function parseBdAddressDetails(address) {
-  const raw = String(address || "").trim();
+  const raw = String(address || "").replace(/['"`’‘]+/g, " ").replace(/\s+/g, " ").trim();
   if (raw.length < 3) {
     return { district: null, zone: null, area: null, matched: false };
   }
@@ -372,8 +610,31 @@ var init_bdLocations = __esm({
         },
         {
           zone: "Rampura & Banasree",
-          aliases: ["rampura", "banasree", "bonosree", "bonoshree"],
-          areas: ["Rampura", "Banasree Block A-G", "South Banasree", "Ulon Road", "Mahanagar Project"]
+          aliases: [
+            "rampura",
+            "west rampura",
+            "east rampura",
+            "rampura kacha bazar",
+            "banasree",
+            "bonosree",
+            "bonoshree",
+            "ulon",
+            "haji para",
+            "meradia"
+          ],
+          areas: [
+            "West Rampura",
+            "East Rampura",
+            "Rampura Kacha Bazar",
+            "Rampura",
+            "Banasree",
+            "Banasree Block A-G",
+            "South Banasree",
+            "Ulon Road",
+            "Haji Para",
+            "Meradia",
+            "Mahanagar Project"
+          ]
         },
         {
           zone: "Khilgaon & Malibagh",
@@ -963,6 +1224,7 @@ var customers = pgTable("customers", {
   unitPrice: doublePrecision("unit_price").notNull().default(0),
   items: jsonb("items").$type().notNull().default([]),
   deliveryCharge: doublePrecision("delivery_charge").notNull().default(0),
+  actualDeliveryCharge: doublePrecision("actual_delivery_charge"),
   amountToCollect: doublePrecision("amount_to_collect").notNull().default(0),
   paidAmount: doublePrecision("paid_amount").notNull().default(0),
   dueAmount: doublePrecision("due_amount").notNull().default(0),
@@ -2466,11 +2728,6 @@ function requireAdmin(req, res, next) {
   next();
 }
 
-// server/routes.ts
-import crypto5 from "node:crypto";
-import express from "express";
-import { z as z2 } from "zod";
-
 // server/pathaoRating.ts
 var PATHAO_STATS_CACHE_TTL_MS = 15 * 60 * 1e3;
 var PATHAO_STATS_CACHE_MAX = 1e3;
@@ -2847,6 +3104,79 @@ async function lookupPathaoCustomerStats(phone11, creds) {
   inFlightPhoneStatsRequests.set(statsCacheKey, work);
   return work;
 }
+async function lookupPathaoConsignmentPortalDetail(consignmentId, creds, options) {
+  const cleanId = String(consignmentId || "").trim();
+  if (!cleanId || !creds || !creds.username || !creds.password) {
+    return null;
+  }
+  if (creds.environment === "sandbox") {
+    return null;
+  }
+  const { parsePathaoOrderBillingPayload: parsePathaoOrderBillingPayload2 } = await Promise.resolve().then(() => (init_pathaoStatus(), pathaoStatus_exports));
+  const accountKey = creds.username.trim().toLowerCase();
+  return enqueueAccountLookup(accountKey, async () => {
+    try {
+      let auth = await getPathaoPanelToken(
+        creds,
+        "merchant_panel",
+        Boolean(options?.forceRefresh)
+      );
+      const queryPortalUrl = async (url, token) => {
+        const res = await fetchWithTimeout(url, {
+          method: "GET",
+          headers: {
+            Accept: "application/json",
+            Authorization: `Bearer ${token}`,
+            Origin: "https://merchant.pathao.com",
+            Referer: "https://merchant.pathao.com/"
+          }
+        });
+        const data = await res.json().catch(() => ({}));
+        return { ok: res.ok, status: res.status, data };
+      };
+      const candidateUrls = [
+        `https://merchant.pathao.com/api/v1/orders/${encodeURIComponent(cleanId)}`,
+        `https://merchant.pathao.com/api/v1/orders/${encodeURIComponent(cleanId)}/details`,
+        `https://merchant.pathao.com/api/v1/orders?search=${encodeURIComponent(cleanId)}`
+      ];
+      let bestParsed = null;
+      for (const url of candidateUrls) {
+        let resp = await queryPortalUrl(url, auth.accessToken);
+        if (resp.status === 401) {
+          auth = await getPathaoPanelToken(creds, "merchant_panel", true);
+          resp = await queryPortalUrl(url, auth.accessToken);
+        }
+        if (!resp.ok) continue;
+        let payloadForParse = resp.data;
+        const innerData = resp.data?.data;
+        const searchRows = Array.isArray(innerData) ? innerData : innerData && typeof innerData === "object" && Array.isArray(innerData.data) ? innerData.data : null;
+        if (searchRows && searchRows.length > 0) {
+          const matchedRow = searchRows.find((row) => {
+            if (!row || typeof row !== "object") return false;
+            const cid = String(row.consignment_id || "").trim();
+            return cid.toLowerCase() === cleanId.toLowerCase();
+          });
+          payloadForParse = matchedRow || searchRows[0];
+        }
+        const parsed = parsePathaoOrderBillingPayload2(payloadForParse, cleanId);
+        if (!bestParsed || parsed.hasBillingBreakdown && !bestParsed.hasBillingBreakdown || parsed.totalFee > bestParsed.totalFee && parsed.hasBillingBreakdown) {
+          bestParsed = parsed;
+        }
+        if (bestParsed.hasBillingBreakdown && bestParsed.deliveryFee > 0) {
+          break;
+        }
+      }
+      return bestParsed;
+    } catch {
+      return null;
+    }
+  });
+}
+
+// server/routes.ts
+import crypto5 from "node:crypto";
+import express from "express";
+import { z as z2 } from "zod";
 
 // src/lib/receiptSizing.ts
 var FONT_SCALE_MIN = 75;
@@ -3956,9 +4286,16 @@ async function upsertPathaoParcelInDb(row, isUpdate) {
     wrapDbError("upsertPathaoParcelInDb", error);
   }
 }
-async function updatePathaoParcelStatusInDb(uid, parcelId, orderStatus) {
+async function updatePathaoParcelStatusInDb(uid, parcelId, orderStatus, deliveryFee) {
   try {
-    await db.update(pathaoParcels).set({ orderStatus, updatedAt: /* @__PURE__ */ new Date() }).where(and(eq2(pathaoParcels.id, parcelId), eq2(pathaoParcels.userId, uid)));
+    const patch = {
+      orderStatus,
+      updatedAt: /* @__PURE__ */ new Date()
+    };
+    if (typeof deliveryFee === "number" && Number.isFinite(deliveryFee) && deliveryFee >= 0) {
+      patch.deliveryFee = Math.round(deliveryFee * 100) / 100;
+    }
+    await db.update(pathaoParcels).set(patch).where(and(eq2(pathaoParcels.id, parcelId), eq2(pathaoParcels.userId, uid)));
     return await listPathaoParcelsInDb(uid);
   } catch (error) {
     wrapDbError("updatePathaoParcelStatusInDb", error);
@@ -4420,6 +4757,7 @@ var customerSchema = z.object({
   unitPrice: z.coerce.number().min(0, "Tk per product cannot be negative.").max(999999999).default(0),
   items: z.array(customerOrderItemSchema).max(30).optional(),
   deliveryCharge: z.coerce.number().min(0, "Delivery charge cannot be negative.").max(999999999).default(0),
+  actualDeliveryCharge: z.union([z.null(), z.coerce.number().min(0, "Actual delivery cost cannot be negative.").max(999999999)]).optional(),
   amountToCollect: z.coerce.number().min(0, "Amount to collect cannot be negative.").max(999999999).default(0),
   paidAmount: z.coerce.number().min(0, "Paid Tk cannot be negative.").max(999999999).default(0),
   dueAmount: z.coerce.number().min(0, "Due Tk cannot be negative.").max(999999999).default(0),
@@ -4469,6 +4807,7 @@ var customerImportRowSchema = z.object({
   unitPrice: z.coerce.number().min(0).max(999999999).default(0),
   items: z.array(customerOrderItemSchema).max(30).optional(),
   deliveryCharge: z.coerce.number().min(0).max(999999999).default(0),
+  actualDeliveryCharge: z.union([z.literal(""), z.null(), z.coerce.number().min(0).max(999999999)]).optional(),
   amountToCollect: z.coerce.number().min(0).max(999999999).default(0),
   paidAmount: z.coerce.number().min(0).max(999999999).optional(),
   dueAmount: z.coerce.number().min(0).max(999999999).optional(),
@@ -6055,6 +6394,7 @@ function createApiRouter() {
             })
           ).max(30).optional(),
           deliveryCharge: z2.coerce.number().min(0).max(999999999).default(0),
+          actualDeliveryCharge: z2.union([z2.literal(""), z2.null(), z2.coerce.number().min(0).max(999999999)]).optional(),
           amountToCollect: z2.coerce.number().min(0).max(999999999).default(0),
           paidAmount: z2.coerce.number().min(0).max(999999999).default(0),
           dueAmount: z2.coerce.number().min(0).max(999999999).default(0),
@@ -6125,7 +6465,7 @@ function createApiRouter() {
           Math.round((explicitAmountToCollect - deliveryCharge) * 100) / 100
         );
       }
-      const resolvedAmountToCollect = explicitAmountToCollect > 0 && productSubtotal === 0 && sanitizedItems.length === 0 ? explicitAmountToCollect : Math.round((productSubtotal + deliveryCharge) * 100) / 100;
+      const resolvedAmountToCollect = explicitAmountToCollect > 0 && productSubtotal === 0 ? explicitAmountToCollect : Math.round((productSubtotal + deliveryCharge) * 100) / 100;
       const canonicalStatus = normalizeOrderStatusServer(values.orderStatus);
       const isReturned = RETURN_STATUS_SET.has(canonicalStatus);
       const hasOrderInfo = Boolean(
@@ -6215,6 +6555,7 @@ function createApiRouter() {
         oldDeducted: Array.isArray(existing?.stockDeductedItems) ? existing.stockDeductedItems : [],
         orderItems: resolvedApprovalStatus === "approved" ? sanitizedItems : []
       });
+      const resolvedActualDeliveryCharge = values.actualDeliveryCharge === void 0 ? existing?.actualDeliveryCharge ?? null : values.actualDeliveryCharge === "" || values.actualDeliveryCharge === null ? null : clampMoney(values.actualDeliveryCharge);
       const nextCustomers = await upsertCustomerInDb(
         {
           id: customerId,
@@ -6241,6 +6582,7 @@ function createApiRouter() {
           unitPrice,
           items: sanitizedItems,
           deliveryCharge,
+          actualDeliveryCharge: resolvedActualDeliveryCharge,
           amountToCollect: resolvedAmountToCollect,
           paidAmount,
           dueAmount,
@@ -6327,6 +6669,7 @@ function createApiRouter() {
           })
         ).max(30).optional(),
         deliveryCharge: z2.coerce.number().min(0).max(999999999).default(0),
+        actualDeliveryCharge: z2.union([z2.literal(""), z2.null(), z2.coerce.number().min(0).max(999999999)]).optional(),
         amountToCollect: z2.coerce.number().min(0).max(999999999).default(0),
         paidAmount: z2.coerce.number().min(0).max(999999999).optional(),
         dueAmount: z2.coerce.number().min(0).max(999999999).optional(),
@@ -6459,6 +6802,7 @@ function createApiRouter() {
             unitPrice,
             items,
             deliveryCharge,
+            actualDeliveryCharge: row.actualDeliveryCharge === void 0 || row.actualDeliveryCharge === null || row.actualDeliveryCharge === "" ? null : clampMoney(row.actualDeliveryCharge),
             amountToCollect: resolvedAmountToCollect,
             paidAmount,
             dueAmount,
@@ -6537,7 +6881,8 @@ function createApiRouter() {
       const parsed = z2.object({
         orderStatus: z2.enum(CUSTOMER_ORDER_STATUS_ENUM),
         bookedDate: z2.string().max(20).optional(),
-        returnReason: z2.string().trim().max(500).optional()
+        returnReason: z2.string().trim().max(500).optional(),
+        actualDeliveryCharge: z2.union([z2.null(), z2.coerce.number().min(0).max(999999999)]).optional()
       }).safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: "Invalid order status." });
@@ -6550,7 +6895,7 @@ function createApiRouter() {
       }
       const canonicalStatus = normalizeOrderStatusServer(parsed.data.orderStatus);
       const oldStatus = normalizeOrderStatusServer(target.orderStatus);
-      const { bookedDate, returnReason } = parsed.data;
+      const { bookedDate, returnReason, actualDeliveryCharge } = parsed.data;
       const currentPayment = resolveCustomerPaymentServer(target);
       const targetTotals = getCustomerOrderTotalsServer(target);
       const wasFullPaid = oldStatus === "paid_delivered" || currentPayment.billTotal > 0 && currentPayment.paidAmount >= currentPayment.billTotal - 0.01 && currentPayment.dueAmount <= 0.01;
@@ -6594,7 +6939,7 @@ function createApiRouter() {
         orderItems: targetTotals.items
       });
       const resolvedReturnReason = returnReason !== void 0 ? returnReason.slice(0, 500) : target.returnReason || "";
-      const nextCustomers = await updateCustomerFieldsInDb(authed.uid, customerId, {
+      const updateFields = {
         orderStatus: canonicalStatus,
         paidAmount: clampMoney(nextPaid),
         dueAmount: clampMoney(nextDue),
@@ -6602,7 +6947,11 @@ function createApiRouter() {
         returnReason: resolvedReturnReason,
         totalSpent: nextTotalSpent,
         stockDeductedItems: invResult.nextDeductedItems
-      });
+      };
+      if (actualDeliveryCharge !== void 0) {
+        updateFields.actualDeliveryCharge = actualDeliveryCharge === null ? null : clampMoney(actualDeliveryCharge);
+      }
+      const nextCustomers = await updateCustomerFieldsInDb(authed.uid, customerId, updateFields);
       const statusLabel = formatOrderStatusLabelServer(canonicalStatus, resolvedBookedDate);
       const logs = await appendActivityLogInDb({
         userId: authed.uid,
@@ -6620,6 +6969,123 @@ function createApiRouter() {
         customers: nextCustomers,
         products: invResult.products,
         productStockLogs: invResult.productStockLogs,
+        activityLogs: logs
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+  router.post("/customers/bulk-apply-pathao", requireAuth, async (req, res, next) => {
+    try {
+      const authed = req.authUser;
+      const itemSchema = z2.object({
+        customerId: z2.string().trim().min(1).max(128),
+        orderStatus: z2.enum(CUSTOMER_ORDER_STATUS_ENUM),
+        actualDeliveryCharge: z2.union([z2.null(), z2.coerce.number().min(0).max(999999999)]).optional(),
+        returnReason: z2.string().trim().max(500).optional()
+      });
+      const batchSchema = z2.object({
+        updates: z2.array(itemSchema).min(1).max(200)
+      });
+      const parsed = batchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message || "Invalid Pathao status batch."
+        });
+        return;
+      }
+      let appliedCount = 0;
+      let latestCustomers = await listCustomersInDb(authed.uid);
+      let latestProducts = await listProductsInDb(authed.uid);
+      let latestStockLogs = await listProductStockLogsInDb(authed.uid);
+      let businessIdForLog = "";
+      for (const entry of parsed.data.updates) {
+        const safeId = assertSafeId(entry.customerId, "customer ID");
+        const target = await getCustomerByIdInDb(authed.uid, safeId);
+        if (!target) continue;
+        if (!businessIdForLog && target.businessId) {
+          businessIdForLog = target.businessId;
+        }
+        const canonicalStatus = normalizeOrderStatusServer(entry.orderStatus);
+        const oldStatus = normalizeOrderStatusServer(target.orderStatus);
+        const currentPayment = resolveCustomerPaymentServer(target);
+        const targetTotals = getCustomerOrderTotalsServer(target);
+        const wasFullPaid = oldStatus === "paid_delivered" || currentPayment.billTotal > 0 && currentPayment.paidAmount >= currentPayment.billTotal - 0.01 && currentPayment.dueAmount <= 0.01;
+        let nextPaid = currentPayment.paidAmount;
+        let nextDue = currentPayment.dueAmount;
+        if (canonicalStatus === "paid_delivered") {
+          if (currentPayment.billTotal > 0) {
+            nextPaid = currentPayment.billTotal;
+            nextDue = 0;
+          }
+        } else if (canonicalStatus === "paid_return") {
+          const targetDelivery = Math.max(0, Number(target.deliveryCharge) || 0);
+          nextPaid = wasFullPaid ? targetDelivery : currentPayment.paidAmount;
+          nextDue = Math.max(0, Math.round((targetDelivery - nextPaid) * 100) / 100);
+        } else if (RETURN_STATUS_SET.has(canonicalStatus)) {
+          nextPaid = 0;
+          nextDue = 0;
+        } else if (wasFullPaid || canonicalStatus === "due" && nextDue <= 1e-3) {
+          nextPaid = 0;
+          nextDue = currentPayment.billTotal;
+        }
+        const resolvedBookedDate = canonicalStatus === "booked" ? target.bookedDate || getTodayDhakaDate() : target.bookedDate || "";
+        const wasReturned = RETURN_STATUS_SET.has(oldStatus);
+        const nowReturned = RETURN_STATUS_SET.has(canonicalStatus);
+        let nextTotalSpent = Number(target.totalSpent) || 0;
+        if ((target.totalOrders || 0) <= 1) {
+          nextTotalSpent = nowReturned ? 0 : targetTotals.productSubtotal;
+        } else if (wasReturned && !nowReturned) {
+          nextTotalSpent = Math.round((nextTotalSpent + targetTotals.productSubtotal) * 100) / 100;
+        } else if (!wasReturned && nowReturned) {
+          nextTotalSpent = Math.max(0, Math.round((nextTotalSpent - targetTotals.productSubtotal) * 100) / 100);
+        }
+        const invResult = await reconcileCustomerOrderInventoryInDb({
+          uid: authed.uid,
+          businessId: target.businessId || "",
+          customerId: safeId,
+          customerName: target.name,
+          orderStatus: canonicalStatus,
+          orderDate: target.orderDate || getTodayDhakaDate(),
+          oldDeducted: Array.isArray(target.stockDeductedItems) ? target.stockDeductedItems : [],
+          orderItems: targetTotals.items
+        });
+        latestProducts = invResult.products;
+        latestStockLogs = invResult.productStockLogs;
+        const updateFields = {
+          orderStatus: canonicalStatus,
+          paidAmount: clampMoney(nextPaid),
+          dueAmount: clampMoney(nextDue),
+          bookedDate: resolvedBookedDate,
+          totalSpent: nextTotalSpent,
+          stockDeductedItems: invResult.nextDeductedItems
+        };
+        if (entry.returnReason !== void 0) {
+          updateFields.returnReason = entry.returnReason.slice(0, 500);
+        }
+        if (entry.actualDeliveryCharge !== void 0) {
+          updateFields.actualDeliveryCharge = entry.actualDeliveryCharge === null ? null : clampMoney(entry.actualDeliveryCharge);
+        }
+        latestCustomers = await updateCustomerFieldsInDb(authed.uid, safeId, updateFields);
+        appliedCount += 1;
+      }
+      const logs = await appendActivityLogInDb({
+        userId: authed.uid,
+        actorEmail: authed.email,
+        mode: "business",
+        businessId: businessIdForLog,
+        action: "customer_updated",
+        summary: `Synced ${appliedCount} order${appliedCount === 1 ? "" : "s"} from Pathao Courier`,
+        entityType: "customer",
+        entityId: "",
+        amount: 0,
+        currency: "BDT"
+      });
+      res.json({
+        appliedCount,
+        customers: latestCustomers,
+        products: latestProducts,
+        productStockLogs: latestStockLogs,
         activityLogs: logs
       });
     } catch (err) {
@@ -7217,14 +7683,22 @@ function createApiRouter() {
           specialInstruction: z2.string().max(300).default(""),
           orderStatus: z2.string().max(80).default("Queued (Draft)"),
           dispatchMode: z2.enum(["api", "queued"]).default("queued")
-        })
+        }),
+        customerSync: z2.object({
+          actualDeliveryCharge: z2.union([z2.null(), z2.coerce.number().min(0).max(999999999)]).optional(),
+          deliveryCharge: z2.coerce.number().min(0).max(999999999).optional(),
+          amountToCollect: z2.coerce.number().min(0).max(999999999).optional(),
+          district: z2.string().trim().max(80).optional(),
+          zone: z2.string().trim().max(80).optional(),
+          area: z2.string().trim().max(80).optional()
+        }).optional()
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid parcel data." });
         return;
       }
-      const { existingId, businessId, parcel } = parsed.data;
+      const { existingId, businessId, parcel, customerSync } = parsed.data;
       const parcelId = existingId ? assertSafeId(existingId, "parcel ID") : generateServerId("pth");
       const now = /* @__PURE__ */ new Date();
       const existing = existingId ? await getPathaoParcelByIdInDb(authed.uid, parcelId) : null;
@@ -7240,6 +7714,55 @@ function createApiRouter() {
         },
         Boolean(existing)
       );
+      let nextCustomers;
+      if (parcel.customerId && customerSync) {
+        const safeCustomerId = assertSafeId(parcel.customerId, "customer ID");
+        const targetCustomer = await getCustomerByIdInDb(authed.uid, safeCustomerId);
+        if (targetCustomer) {
+          const customerUpdates = {};
+          if (customerSync.actualDeliveryCharge !== void 0) {
+            customerUpdates.actualDeliveryCharge = customerSync.actualDeliveryCharge === null ? null : clampMoney(customerSync.actualDeliveryCharge);
+          }
+          if (customerSync.deliveryCharge !== void 0) {
+            const nextCustDelivery = clampMoney(customerSync.deliveryCharge);
+            customerUpdates.deliveryCharge = nextCustDelivery;
+            const cTotals = getCustomerOrderTotalsServer(
+              targetCustomer
+            );
+            const nextBill = cTotals.productSubtotal > 0 ? Math.round((cTotals.productSubtotal + nextCustDelivery) * 100) / 100 : customerSync.amountToCollect !== void 0 ? clampMoney(customerSync.amountToCollect) : nextCustDelivery;
+            customerUpdates.amountToCollect = nextBill;
+            const canonStatus = normalizeOrderStatusServer(targetCustomer.orderStatus);
+            if (!RETURN_STATUS_SET.has(canonStatus)) {
+              const paid = Math.max(0, Number(targetCustomer.paidAmount) || 0);
+              if (canonStatus === "paid_delivered") {
+                customerUpdates.paidAmount = nextBill;
+                customerUpdates.dueAmount = 0;
+              } else {
+                customerUpdates.dueAmount = Math.max(
+                  0,
+                  Math.round((nextBill - paid) * 100) / 100
+                );
+              }
+            }
+          }
+          if (customerSync.district) {
+            customerUpdates.district = customerSync.district.slice(0, 80);
+          }
+          if (customerSync.zone) {
+            customerUpdates.zone = customerSync.zone.slice(0, 80);
+          }
+          if (customerSync.area) {
+            customerUpdates.area = customerSync.area.slice(0, 80);
+          }
+          if (Object.keys(customerUpdates).length > 0) {
+            nextCustomers = await updateCustomerFieldsInDb(
+              authed.uid,
+              safeCustomerId,
+              customerUpdates
+            );
+          }
+        }
+      }
       const logs = await appendActivityLogInDb({
         userId: authed.uid,
         actorEmail: authed.email,
@@ -7252,7 +7775,12 @@ function createApiRouter() {
         amount: parcel.amountToCollect,
         currency: "BDT"
       });
-      res.json({ parcelId, pathaoParcels: nextParcels, activityLogs: logs });
+      res.json({
+        parcelId,
+        pathaoParcels: nextParcels,
+        ...nextCustomers ? { customers: nextCustomers } : {},
+        activityLogs: logs
+      });
     } catch (err) {
       next(err);
     }
@@ -8229,6 +8757,7 @@ async function ensureDatabaseSchema() {
       unit_price double precision NOT NULL DEFAULT 0,
       items jsonb NOT NULL DEFAULT '[]'::jsonb,
       delivery_charge double precision NOT NULL DEFAULT 0,
+      actual_delivery_charge double precision,
       amount_to_collect double precision NOT NULL DEFAULT 0,
       paid_amount double precision NOT NULL DEFAULT 0,
       due_amount double precision NOT NULL DEFAULT 0,
@@ -8417,7 +8946,7 @@ async function ensureDatabaseSchema() {
         (table_name = 'users' AND column_name IN ('password_hash', 'auth_provider'))
         OR (table_name = 'user_settings' AND column_name = 'fraud_threshold_percent')
         OR (table_name = 'expenses' AND column_name IN ('source_product_id', 'source_stock_log_id'))
-        OR (table_name = 'customers' AND column_name IN ('return_reason', 'source', 'approval_status', 'external_order_id'))
+        OR (table_name = 'customers' AND column_name IN ('return_reason', 'source', 'approval_status', 'external_order_id', 'actual_delivery_charge'))
         OR (table_name = 'business_partners' AND column_name = 'paid_amount')
         OR (table_name = 'customer_receipts' AND column_name = 'is_courier_sticker')
         OR (table_name = 'website_integrations' AND column_name = 'id')
@@ -8445,13 +8974,14 @@ async function ensureDatabaseSchema() {
       ADD COLUMN IF NOT EXISTS source_stock_log_id text NOT NULL DEFAULT '';
     `);
   }
-  if (!has("customers", "return_reason") || !has("customers", "source") || !has("customers", "approval_status") || !has("customers", "external_order_id")) {
+  if (!has("customers", "return_reason") || !has("customers", "source") || !has("customers", "approval_status") || !has("customers", "external_order_id") || !has("customers", "actual_delivery_charge")) {
     await execDdlSafe(sql2`
       ALTER TABLE customers
       ADD COLUMN IF NOT EXISTS return_reason text NOT NULL DEFAULT '',
       ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'manual',
       ADD COLUMN IF NOT EXISTS approval_status text NOT NULL DEFAULT 'approved',
-      ADD COLUMN IF NOT EXISTS external_order_id text NOT NULL DEFAULT '';
+      ADD COLUMN IF NOT EXISTS external_order_id text NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS actual_delivery_charge double precision;
     `);
   }
   if (!has("business_partners", "paid_amount")) {
@@ -8501,6 +9031,7 @@ async function ensureDatabaseSchema() {
 }
 
 // server.ts
+init_pathaoStatus();
 var __filename = fileURLToPath(import.meta.url);
 var __dirname = path3.dirname(__filename);
 var rawPort = process.env.PORT?.trim();
@@ -8754,7 +9285,7 @@ var pathaoCitiesCache = /* @__PURE__ */ new Map();
 var pathaoZonesCache = /* @__PURE__ */ new Map();
 var pathaoAreasCache = /* @__PURE__ */ new Map();
 function normalizeLocationToken(val) {
-  return String(val || "").toLowerCase().replace(/[&/.,\-_()]+/g, " ").replace(/\s+/g, " ").trim();
+  return String(val || "").toLowerCase().replace(/['"`’‘&/.,\-_()]+/g, " ").replace(/\s+/g, " ").trim();
 }
 function escapeRegExpLocation(val) {
   return val.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -8886,11 +9417,14 @@ function findBestPathaoCity(cities, districtOrText) {
   }
   return null;
 }
-function findBestPathaoZone(zones, rawAddress, hintZone, hintArea) {
+function findBestPathaoZone(zones, rawAddress, hintZone, hintArea, extraAliases = []) {
   if (zones.length === 0) return null;
   const normAddr = normalizeLocationToken(rawAddress);
   const normHintZone = normalizeLocationToken(hintZone || "");
   const normHintArea = normalizeLocationToken(hintArea || "");
+  const normAliases = Array.from(
+    new Set(extraAliases.map((a) => normalizeLocationToken(a)).filter((a) => a.length >= 2))
+  );
   let best = null;
   let bestScore = 0;
   for (const z3 of zones) {
@@ -8924,6 +9458,13 @@ function findBestPathaoZone(zones, rawAddress, hintZone, hintArea) {
     }
     if (normHintArea && (zn === normHintArea || containsLocationPhrase(zn, normHintArea))) {
       score = Math.max(score, 230 + normHintArea.length);
+    }
+    for (const alias of normAliases) {
+      if (zn === alias) {
+        score = Math.max(score, 250 + alias.length);
+      } else if (containsLocationPhrase(zn, alias) || containsLocationPhrase(alias, zn)) {
+        score = Math.max(score, 195 + alias.length);
+      }
     }
     if (score > bestScore) {
       bestScore = score;
@@ -8970,6 +9511,117 @@ async function resolvePathaoCityIdByDistrict(cfg, districtName) {
   const list = await getCachedPathaoCities(cfg);
   const match = findBestPathaoCity(list, districtName);
   return match?.city_id || null;
+}
+function extractValidationMessages(val, prefix = "", out = []) {
+  if (out.length >= 6 || val === null || val === void 0) return out;
+  if (typeof val === "string") {
+    const clean = val.trim();
+    if (clean) out.push(prefix ? `${prefix}: ${clean}` : clean);
+    return out;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      extractValidationMessages(item, prefix, out);
+      if (out.length >= 6) break;
+    }
+    return out;
+  }
+  if (typeof val === "object") {
+    for (const [k, v] of Object.entries(val)) {
+      const label = k.replace(/_/g, " ").trim();
+      const nextPrefix = prefix ? `${prefix} ${label}` : label;
+      extractValidationMessages(v, nextPrefix, out);
+      if (out.length >= 6) break;
+    }
+  }
+  return out;
+}
+function formatPathaoValidationError(data, fallback) {
+  const baseMessage = String(data.message || "").trim() || fallback;
+  const fieldMsgs = extractValidationMessages(data.errors);
+  if (fieldMsgs.length === 0) return baseMessage;
+  return `${baseMessage} (${fieldMsgs.slice(0, 3).join("; ")})`;
+}
+var pathaoPricePlanCache = /* @__PURE__ */ new Map();
+var pathaoOrderSyncCache = /* @__PURE__ */ new Map();
+async function fetchMergedPathaoOrderDetail(cfg, consignmentId, options) {
+  const cleanId = consignmentId.trim();
+  const cacheKey = `${cfg.baseUrl}::${cfg.username.toLowerCase()}::${cleanId.toLowerCase()}`;
+  if (!options?.forceRefresh) {
+    const cached = pathaoOrderSyncCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return { ok: true, status: 200, billing: { ...cached.billing }, error: "" };
+    }
+  }
+  const hermesRes = await pathaoFetch(
+    cfg,
+    `/aladdin/api/v1/orders/${encodeURIComponent(cleanId)}/info`,
+    { method: "GET" }
+  );
+  const hermesParsed = hermesRes.ok ? parsePathaoOrderBillingPayload(hermesRes.data, cleanId) : null;
+  let portalParsed = null;
+  if (cfg.environment === "production" && cfg.username && cfg.password) {
+    portalParsed = await lookupPathaoConsignmentPortalDetail(
+      cleanId,
+      {
+        username: cfg.username,
+        password: cfg.password,
+        clientId: cfg.clientId,
+        clientSecret: cfg.clientSecret,
+        environment: cfg.environment
+      },
+      { forceRefresh: options?.forceRefresh }
+    );
+  }
+  if (!hermesParsed && !portalParsed) {
+    return {
+      ok: false,
+      status: hermesRes.status || 404,
+      billing: null,
+      error: hermesRes.data?.message || "Unable to fetch Pathao parcel status or billing."
+    };
+  }
+  const deliveryFee = portalParsed && portalParsed.deliveryFee > 0 ? portalParsed.deliveryFee : hermesParsed?.deliveryFee || 0;
+  const codFee = portalParsed && portalParsed.codFee > 0 ? portalParsed.codFee : hermesParsed?.codFee || 0;
+  const returnFee = portalParsed && portalParsed.returnFee > 0 ? portalParsed.returnFee : hermesParsed?.returnFee || 0;
+  const additionalCharge = portalParsed && portalParsed.additionalCharge > 0 ? portalParsed.additionalCharge : hermesParsed?.additionalCharge || 0;
+  const discount = portalParsed && portalParsed.discount > 0 ? portalParsed.discount : hermesParsed?.discount || 0;
+  const explicitTotalFee = portalParsed && portalParsed.totalFee > 0 ? portalParsed.totalFee : hermesParsed?.totalFee || 0;
+  const forwardWithoutReturn = Math.max(
+    0,
+    Math.round((deliveryFee + codFee + additionalCharge - discount) * 100) / 100
+  );
+  const computedTotalFee = Math.max(
+    0,
+    Math.round((deliveryFee + codFee + returnFee + additionalCharge - discount) * 100) / 100
+  );
+  const totalFee = explicitTotalFee > 0 ? returnFee > 0 && computedTotalFee > explicitTotalFee + 0.5 && Math.abs(explicitTotalFee - forwardWithoutReturn) <= 0.5 ? computedTotalFee : explicitTotalFee : computedTotalFee;
+  const merged = {
+    consignmentId: hermesParsed?.consignmentId || portalParsed?.consignmentId || cleanId,
+    orderStatus: hermesParsed?.orderStatus && hermesParsed.orderStatus !== "Pending" ? hermesParsed.orderStatus : portalParsed?.orderStatus || hermesParsed?.orderStatus || "Pending",
+    orderStatusSlug: hermesParsed?.orderStatusSlug || portalParsed?.orderStatusSlug || "",
+    deliveryFee,
+    codFee,
+    returnFee,
+    additionalCharge,
+    discount,
+    totalFee,
+    amountToCollect: portalParsed?.amountToCollect || hermesParsed?.amountToCollect || 0,
+    collectedAmount: portalParsed?.collectedAmount || hermesParsed?.collectedAmount || 0,
+    updatedAt: hermesParsed?.updatedAt || portalParsed?.updatedAt || "",
+    hasBillingBreakdown: Boolean(
+      portalParsed?.hasBillingBreakdown || hermesParsed?.hasBillingBreakdown || totalFee > 0
+    )
+  };
+  if (pathaoOrderSyncCache.size >= 600) {
+    const oldest = pathaoOrderSyncCache.keys().next().value;
+    if (oldest) pathaoOrderSyncCache.delete(oldest);
+  }
+  pathaoOrderSyncCache.set(cacheKey, {
+    expiresAt: Date.now() + 5 * 60 * 1e3,
+    billing: { ...merged }
+  });
+  return { ok: true, status: 200, billing: merged, error: "" };
 }
 function normalizeIncomingWebsitePayload(raw) {
   if (raw.customerName && raw.phone && Array.isArray(raw.items)) {
@@ -9560,7 +10212,10 @@ async function startServer() {
       });
       if (!result.ok) {
         res.status(result.status).json({
-          error: result.data.message || "Pathao rejected the parcel request.",
+          error: formatPathaoValidationError(
+            result.data,
+            "Pathao rejected the parcel request."
+          ),
           details: result.data
         });
         return;
@@ -9652,21 +10307,35 @@ async function startServer() {
         res.status(503).json({ error: "Pathao credentials not configured for tracking." });
         return;
       }
-      const result = await pathaoFetch(
-        cfg,
-        `/aladdin/api/v1/orders/${encodeURIComponent(parcel.consignmentId)}/info`,
-        { method: "GET" }
-      );
-      if (!result.ok) {
-        res.status(result.status).json({
-          error: result.data.message || "Unable to fetch Pathao parcel info."
-        });
+      const forceRefresh = String(req.query.refresh || "") === "1";
+      const detail = await fetchMergedPathaoOrderDetail(cfg, parcel.consignmentId, {
+        forceRefresh
+      });
+      if (!detail.ok || !detail.billing) {
+        res.status(detail.status).json({ error: detail.error });
         return;
       }
-      const info = result.data.data || {};
+      const b = detail.billing;
+      const nextParcels = await updatePathaoParcelStatusInDb(
+        authed.uid,
+        parcel.id,
+        b.orderStatus || parcel.orderStatus,
+        b.totalFee > 0 ? b.totalFee : void 0
+      );
       res.json({
-        consignment_id: info.consignment_id || parcel.consignmentId,
-        order_status: info.order_status || info.order_status_slug || parcel.orderStatus
+        consignment_id: b.consignmentId,
+        order_status: b.orderStatus || parcel.orderStatus,
+        order_status_slug: b.orderStatusSlug,
+        delivery_fee: b.deliveryFee,
+        cod_fee: b.codFee,
+        return_fee: b.returnFee,
+        total_fee: b.totalFee,
+        has_billing_breakdown: b.hasBillingBreakdown,
+        mapped_customer_status: mapPathaoStatusToCustomerStatus(
+          b.orderStatusSlug || b.orderStatus
+        ),
+        updated_at: b.updatedAt,
+        pathaoParcels: nextParcels
       });
     } catch (err) {
       res.status(500).json({
@@ -9746,6 +10415,70 @@ async function startServer() {
     const areas = await getCachedPathaoAreas(cfg, zoneId);
     res.json({ areas });
   });
+  app.post("/api/pathao/price-plan", requireAuth, async (req, res) => {
+    try {
+      const body = req.body || {};
+      const requestedIntegrationId = String(body.integrationId || "").trim() || void 0;
+      const cfg = await resolvePathaoConfig(req, requestedIntegrationId);
+      if (!cfg.configured) {
+        res.status(503).json({
+          error: "Pathao Merchant API credentials are not configured for price estimation."
+        });
+        return;
+      }
+      const storeId = Number(body.store_id || cfg.defaultStoreId || 0);
+      const cityId = Number(body.recipient_city || 0);
+      const zoneId = Number(body.recipient_zone || 0);
+      const itemType = Number(body.item_type) === 1 ? 1 : 2;
+      const deliveryType = Number(body.delivery_type) === 12 ? 12 : 48;
+      const itemWeight = Math.max(0.1, Math.min(500, Number(body.item_weight) || 0.5));
+      const amountToCollect = Math.max(0, Math.round(Number(body.amount_to_collect) || 0));
+      if (!Number.isFinite(cityId) || cityId <= 0 || !Number.isFinite(zoneId) || zoneId <= 0) {
+        res.status(400).json({ error: "Valid Pathao City and Zone are required for delivery quote." });
+        return;
+      }
+      const cacheKey = `${cfg.baseUrl}::${storeId}::${cityId}::${zoneId}::${itemType}::${deliveryType}::${itemWeight}::${amountToCollect}`;
+      const cached = pathaoPricePlanCache.get(cacheKey);
+      if (cached && Date.now() < cached.expiresAt) {
+        res.json(cached.payload);
+        return;
+      }
+      const result = await pathaoFetch(cfg, "/aladdin/api/v1/merchant/price-plan", {
+        method: "POST",
+        body: JSON.stringify({
+          ...storeId > 0 ? { store_id: storeId } : {},
+          item_type: itemType,
+          delivery_type: deliveryType,
+          item_weight: itemWeight,
+          recipient_city: cityId,
+          recipient_zone: zoneId
+        })
+      });
+      if (!result.ok) {
+        res.status(result.status).json({
+          error: formatPathaoValidationError(
+            result.data,
+            "Unable to fetch delivery quote from Pathao."
+          )
+        });
+        return;
+      }
+      const parsed = parsePathaoPricePlanPayload(result.data, amountToCollect);
+      if (pathaoPricePlanCache.size >= 400) {
+        const oldest = pathaoPricePlanCache.keys().next().value;
+        if (oldest) pathaoPricePlanCache.delete(oldest);
+      }
+      pathaoPricePlanCache.set(cacheKey, {
+        expiresAt: Date.now() + 2 * 60 * 1e3,
+        payload: parsed
+      });
+      res.json(parsed);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Unable to estimate Pathao delivery charge."
+      });
+    }
+  });
   app.post("/api/pathao/parse-address", requireAuth, async (req, res) => {
     const body = req.body || {};
     const rawAddress = String(body.address || "").trim();
@@ -9763,7 +10496,7 @@ async function startServer() {
       });
       return;
     }
-    const { parseBdAddressDetails: parseBdAddressDetails2, BD_DISTRICT_ALIASES: BD_DISTRICT_ALIASES2 } = await Promise.resolve().then(() => (init_bdLocations(), bdLocations_exports));
+    const { parseBdAddressDetails: parseBdAddressDetails2, BD_DISTRICT_ALIASES: BD_DISTRICT_ALIASES2, BD_ZONES_BY_DISTRICT: BD_ZONES_BY_DISTRICT2 } = await Promise.resolve().then(() => (init_bdLocations(), bdLocations_exports));
     const localParsed = parseBdAddressDetails2(rawAddress);
     let district = localParsed.district;
     let zone = localParsed.zone;
@@ -9836,11 +10569,15 @@ async function startServer() {
             if (zones.length > 0) {
               let matchedZone = zoneId > 0 ? zones.find((z3) => z3.zone_id === zoneId) || null : null;
               if (!matchedZone) {
+                const catalogEntry = (BD_ZONES_BY_DISTRICT2[district || ""] || []).find(
+                  (entry) => entry.zone.toLowerCase() === String(zone || localParsed.zone || "").toLowerCase()
+                );
                 matchedZone = findBestPathaoZone(
                   zones,
                   rawAddress,
                   zone || localParsed.zone,
-                  area || localParsed.area
+                  area || localParsed.area,
+                  catalogEntry ? [catalogEntry.zone, ...catalogEntry.aliases] : []
                 );
               }
               if (matchedZone) {
@@ -9947,7 +10684,10 @@ async function startServer() {
       });
       if (!result.ok) {
         res.status(result.status).json({
-          error: result.data.message || "Pathao rejected the parcel request.",
+          error: formatPathaoValidationError(
+            result.data,
+            "Pathao rejected the parcel request."
+          ),
           details: result.data
         });
         return;
@@ -9980,27 +10720,192 @@ async function startServer() {
       return;
     }
     try {
-      const result = await pathaoFetch(
-        cfg,
-        `/aladdin/api/v1/orders/${encodeURIComponent(consignmentId)}/info`,
-        { method: "GET" }
-      );
-      if (!result.ok) {
-        res.status(result.status).json({
-          error: result.data.message || "Unable to fetch Pathao parcel info.",
-          details: result.data
+      const authed = req.authUser;
+      const forceRefresh = String(req.query.refresh || "") === "1";
+      const detail = await fetchMergedPathaoOrderDetail(cfg, consignmentId, { forceRefresh });
+      if (!detail.ok || !detail.billing) {
+        res.status(detail.status).json({
+          error: detail.error || "Unable to fetch Pathao parcel info."
         });
         return;
       }
-      const info = result.data.data || {};
+      const b = detail.billing;
+      const matchedParcel = await findPathaoParcelForLookupInDb(authed.uid, {
+        consignmentId: b.consignmentId
+      });
+      let updatedParcels;
+      if (matchedParcel) {
+        updatedParcels = await updatePathaoParcelStatusInDb(
+          authed.uid,
+          matchedParcel.id,
+          b.orderStatus || matchedParcel.orderStatus,
+          b.totalFee > 0 ? b.totalFee : void 0
+        );
+      }
       res.json({
-        consignment_id: info.consignment_id || consignmentId,
-        order_status: info.order_status || info.order_status_slug || "Pending",
-        updated_at: info.updated_at || ""
+        consignment_id: b.consignmentId,
+        order_status: b.orderStatus || "Pending",
+        order_status_slug: b.orderStatusSlug,
+        delivery_fee: b.deliveryFee,
+        cod_fee: b.codFee,
+        return_fee: b.returnFee,
+        additional_charge: b.additionalCharge,
+        discount: b.discount,
+        total_fee: b.totalFee,
+        amount_to_collect: b.amountToCollect,
+        collected_amount: b.collectedAmount,
+        has_billing_breakdown: b.hasBillingBreakdown,
+        mapped_customer_status: mapPathaoStatusToCustomerStatus(
+          b.orderStatusSlug || b.orderStatus
+        ),
+        updated_at: b.updatedAt,
+        ...updatedParcels ? { pathaoParcels: updatedParcels } : {}
       });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : "Unable to fetch parcel tracking from Pathao."
+      });
+    }
+  });
+  app.post("/api/pathao/sync-trackable", requireAuth, async (req, res) => {
+    try {
+      const authed = req.authUser;
+      const body = req.body || {};
+      const businessIdFilter = String(body.businessId || "").trim();
+      const forceRefresh = Boolean(body.forceRefresh);
+      const maxUncached = Math.max(
+        1,
+        Math.min(25, Number(body.maxUncached) || 20)
+      );
+      const customerIdFilter = Array.isArray(body.customerIds) ? new Set(body.customerIds.map((id) => String(id).trim()).filter(Boolean)) : null;
+      const [allParcels, allCustomers] = await Promise.all([
+        listPathaoParcelsInDb(authed.uid),
+        listCustomersInDb(authed.uid)
+      ]);
+      const customerById = new Map(allCustomers.map((c) => [c.id, c]));
+      const parcelsWithConsignment = allParcels.filter((p) => {
+        if (!p.consignmentId || !p.consignmentId.trim()) return false;
+        if ((p.courierProvider || "pathao").toLowerCase() !== "pathao") return false;
+        if (businessIdFilter && (p.businessId || "") !== businessIdFilter) return false;
+        if (customerIdFilter && (!p.customerId || !customerIdFilter.has(p.customerId))) {
+          return false;
+        }
+        return true;
+      }).sort((a, b) => {
+        const ca = a.customerId ? customerById.get(a.customerId) : void 0;
+        const cb = b.customerId ? customerById.get(b.customerId) : void 0;
+        const ta = ca && isCustomerStatusTrackable(ca.orderStatus) ? 1 : 0;
+        const tb = cb && isCustomerStatusTrackable(cb.orderStatus) ? 1 : 0;
+        if (ta !== tb) return tb - ta;
+        const timeA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+        const timeB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+        return timeB - timeA;
+      });
+      const cfg = await resolvePathaoConfig(req);
+      if (!cfg.configured) {
+        res.json({
+          configured: false,
+          checkedCount: 0,
+          updatedParcelsCount: 0,
+          rateLimited: false,
+          suggestions: []
+        });
+        return;
+      }
+      let uncachedCount = 0;
+      let checkedCount = 0;
+      let updatedParcelsCount = 0;
+      let rateLimited = false;
+      let latestParcels = allParcels;
+      const suggestions = [];
+      const seenConsignments = /* @__PURE__ */ new Set();
+      for (const parcel of parcelsWithConsignment) {
+        const cid = parcel.consignmentId.trim();
+        if (seenConsignments.has(cid.toLowerCase())) continue;
+        seenConsignments.add(cid.toLowerCase());
+        const linkedCustomer = parcel.customerId ? customerById.get(parcel.customerId) : void 0;
+        const isTrackable = linkedCustomer ? isCustomerStatusTrackable(linkedCustomer.orderStatus) : true;
+        if (!forceRefresh && !customerIdFilter && linkedCustomer && !isTrackable) {
+          continue;
+        }
+        const cfgForParcel = parcel.courierIntegrationId && parcel.courierIntegrationId !== cfg.integrationId ? await resolvePathaoConfig(req, parcel.courierIntegrationId) : cfg;
+        if (!cfgForParcel.configured) continue;
+        const cacheKey = `${cfgForParcel.baseUrl}::${cfgForParcel.username.toLowerCase()}::${cid.toLowerCase()}`;
+        const hasCache = !forceRefresh && pathaoOrderSyncCache.has(cacheKey);
+        if (!hasCache) {
+          if (uncachedCount >= maxUncached) break;
+          uncachedCount += 1;
+        }
+        const detail = await fetchMergedPathaoOrderDetail(cfgForParcel, cid, {
+          forceRefresh
+        });
+        if (!detail.ok || !detail.billing) {
+          if (detail.status === 429) {
+            rateLimited = true;
+            break;
+          }
+          continue;
+        }
+        checkedCount += 1;
+        const b = detail.billing;
+        const nextParcelFee = b.totalFee > 0 ? b.totalFee : Number(parcel.deliveryFee) || 0;
+        if (b.orderStatus !== parcel.orderStatus || Math.abs(nextParcelFee - (Number(parcel.deliveryFee) || 0)) > 0.01) {
+          latestParcels = await updatePathaoParcelStatusInDb(
+            authed.uid,
+            parcel.id,
+            b.orderStatus || parcel.orderStatus,
+            nextParcelFee > 0 ? nextParcelFee : void 0
+          );
+          updatedParcelsCount += 1;
+        }
+        if (!linkedCustomer) continue;
+        const currentStatus = String(linkedCustomer.orderStatus || "pending").trim().toLowerCase();
+        const mappedStatus = mapPathaoStatusToCustomerStatus(
+          b.orderStatusSlug || b.orderStatus,
+          {
+            currentStatus,
+            paidAmount: Number(linkedCustomer.paidAmount) || 0
+          }
+        );
+        const statusChanged = Boolean(mappedStatus && mappedStatus !== currentStatus);
+        const currentActual = linkedCustomer.actualDeliveryCharge !== void 0 && linkedCustomer.actualDeliveryCharge !== null ? Number(linkedCustomer.actualDeliveryCharge) : null;
+        const extractedFee = b.totalFee > 0 ? b.totalFee : nextParcelFee;
+        const feeChanged = extractedFee > 0 && (currentActual === null || Math.abs(currentActual - extractedFee) > 0.01);
+        if (statusChanged || feeChanged) {
+          suggestions.push({
+            customerId: linkedCustomer.id,
+            parcelId: parcel.id,
+            consignmentId: cid,
+            customerName: linkedCustomer.name,
+            customerPhone: linkedCustomer.phone,
+            currentCustomerStatus: currentStatus,
+            suggestedCustomerStatus: mappedStatus,
+            pathaoRawStatus: b.orderStatus || "Pending",
+            currentActualDeliveryCharge: currentActual,
+            customerDeliveryCharge: Math.max(0, Number(linkedCustomer.deliveryCharge) || 0),
+            extractedTotalFee: extractedFee,
+            deliveryFee: b.deliveryFee,
+            codFee: b.codFee,
+            returnFee: b.returnFee,
+            hasBillingBreakdown: b.hasBillingBreakdown,
+            statusChanged,
+            feeChanged,
+            isTrackable,
+            updatedAt: b.updatedAt || ""
+          });
+        }
+      }
+      res.json({
+        configured: true,
+        checkedCount,
+        updatedParcelsCount,
+        rateLimited,
+        suggestions,
+        pathaoParcels: latestParcels
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Unable to sync trackable Pathao orders."
       });
     }
   });
