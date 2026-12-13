@@ -443,8 +443,8 @@ export interface PathaoParcel {
 }
 
 export type ReceiptLogoType = 'monogram' | 'uploaded' | 'minimal_text';
-export type ReceiptLogoSize = 'sm' | 'md' | 'lg';
-export type ReceiptLogoPosition = 'left' | 'center';
+export type ReceiptLogoSize = 'sm' | 'md' | 'lg' | 'xl' | (string & {});
+export type ReceiptLogoPosition = 'left' | 'center' | 'right';
 export type ReceiptTextStyle =
   | 'modern_sans'
   | 'classic_serif'
@@ -452,7 +452,7 @@ export type ReceiptTextStyle =
   | 'editorial_display'
   | 'compact_grotesk'
   | 'bangla_clean';
-export type ReceiptFontSizeScale = 'sm' | 'md' | 'lg';
+export type ReceiptFontSizeScale = 'sm' | 'md' | 'lg' | 'xl' | (string & {});
 export type ReceiptPaperStyle =
   | 'a4_clean'
   | 'a5_half'
@@ -460,6 +460,7 @@ export type ReceiptPaperStyle =
   | 'thermal_58mm'
   | 'sticker_4x6'
   | 'sticker_3x2'
+  | 'sticker_2x3'
   | 'dark_luxury';
 export type ReceiptStatus = 'paid' | 'partial' | 'cod' | 'unpaid';
 export type DeliveryZone = 'inside_dhaka' | 'outside_dhaka' | 'pickup';
@@ -607,6 +608,8 @@ export interface PathaoCustomerRatingStats {
   riskLevel: 'safe' | 'moderate' | 'risky' | 'new' | 'unknown';
   note?: string;
   error?: string;
+  rateLimited?: boolean;
+  cached?: boolean;
 }
 
 export interface PhoneFraudCheckResult {

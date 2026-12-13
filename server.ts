@@ -6,6 +6,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type AuthedRequest, enforceCsrfHeader, requireAuth } from './server/auth.ts';
+import { lookupPathaoConsignmentPortalDetail } from './server/pathaoRating.ts';
 import { createApiRouter } from './server/routes.ts';
 import { ensureDatabaseSchema } from './src/db/ensureSchema.ts';
 import {
@@ -17,10 +18,18 @@ import {
   getWebsiteIntegrationByIdPublicInDb,
   listCourierIntegrationsInDb,
   listCustomersInDb,
+  listPathaoParcelsInDb,
   reconcileCustomerOrderInventoryInDb,
   resolveActiveCourierIntegrationInDb,
+  updatePathaoParcelStatusInDb,
   upsertCustomerInDb,
 } from './src/db/ledger.ts';
+import {
+  isCustomerStatusTrackable,
+  mapPathaoStatusToCustomerStatus,
+  parsePathaoOrderBillingPayload,
+  parsePathaoPricePlanPayload,
+} from './src/lib/pathaoStatus.ts';
 import { websiteOrderWebhookSchema } from './src/lib/validators/schemas.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -393,28 +402,447 @@ function getCourierBaseUrlForProvider(provider: string, environment: string): st
   return '';
 }
 
+interface PathaoCityItem {
+  city_id: number;
+  city_name: string;
+}
+
+interface PathaoZoneItem {
+  zone_id: number;
+  zone_name: string;
+}
+
+interface PathaoAreaItem {
+  area_id: number;
+  area_name: string;
+}
+
+const PATHAO_DIRECTORY_TTL_MS = 12 * 60 * 60 * 1000;
+const pathaoCitiesCache = new Map<string, { expiresAt: number; data: PathaoCityItem[] }>();
+const pathaoZonesCache = new Map<string, { expiresAt: number; data: PathaoZoneItem[] }>();
+const pathaoAreasCache = new Map<string, { expiresAt: number; data: PathaoAreaItem[] }>();
+
+function normalizeLocationToken(val: string): string {
+  return String(val || '')
+    .toLowerCase()
+    .replace(/['"`&/.,\-_()]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function escapeRegExpLocation(val: string): string {
+  return val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsLocationPhrase(normalizedHaystack: string, normalizedNeedle: string): boolean {
+  if (!normalizedNeedle || normalizedNeedle.length < 2) return false;
+  const escaped = escapeRegExpLocation(normalizedNeedle);
+  return new RegExp(`(?:^|\\s)${escaped}(?:$|\\s)`, 'i').test(normalizedHaystack);
+}
+
+async function getCachedPathaoCities(cfg: PathaoMerchantConfig): Promise<PathaoCityItem[]> {
+  if (!cfg.configured) return [];
+  const cacheKey = cfg.baseUrl;
+  const cached = pathaoCitiesCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.data;
+  }
+  try {
+    const res = await pathaoFetch(cfg, '/aladdin/api/v1/city-list', { method: 'GET' });
+    if (!res.ok) return cached?.data || [];
+    const rawList =
+      ((res.data.data as { data?: unknown[] } | undefined)?.data as unknown[] | undefined) || [];
+    const list: PathaoCityItem[] = rawList
+      .map((item) => {
+        const rec = item as Record<string, unknown>;
+        return {
+          city_id: Number(rec.city_id || 0),
+          city_name: String(rec.city_name || '').trim(),
+        };
+      })
+      .filter((c) => c.city_id > 0 && Boolean(c.city_name));
+    if (list.length > 0) {
+      pathaoCitiesCache.set(cacheKey, {
+        expiresAt: Date.now() + PATHAO_DIRECTORY_TTL_MS,
+        data: list,
+      });
+    }
+    return list;
+  } catch {
+    return cached?.data || [];
+  }
+}
+
+async function getCachedPathaoZones(
+  cfg: PathaoMerchantConfig,
+  cityId: number
+): Promise<PathaoZoneItem[]> {
+  if (!cfg.configured || !Number.isFinite(cityId) || cityId <= 0) return [];
+  const cacheKey = `${cfg.baseUrl}::${cityId}`;
+  const cached = pathaoZonesCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.data;
+  }
+  try {
+    const res = await pathaoFetch(cfg, `/aladdin/api/v1/cities/${cityId}/zone-list`, {
+      method: 'GET',
+    });
+    if (!res.ok) return cached?.data || [];
+    const rawList =
+      ((res.data.data as { data?: unknown[] } | undefined)?.data as unknown[] | undefined) || [];
+    const list: PathaoZoneItem[] = rawList
+      .map((item) => {
+        const rec = item as Record<string, unknown>;
+        return {
+          zone_id: Number(rec.zone_id || 0),
+          zone_name: String(rec.zone_name || '').trim(),
+        };
+      })
+      .filter((z) => z.zone_id > 0 && Boolean(z.zone_name));
+    if (list.length > 0) {
+      pathaoZonesCache.set(cacheKey, {
+        expiresAt: Date.now() + PATHAO_DIRECTORY_TTL_MS,
+        data: list,
+      });
+    }
+    return list;
+  } catch {
+    return cached?.data || [];
+  }
+}
+
+async function getCachedPathaoAreas(
+  cfg: PathaoMerchantConfig,
+  zoneId: number
+): Promise<PathaoAreaItem[]> {
+  if (!cfg.configured || !Number.isFinite(zoneId) || zoneId <= 0) return [];
+  const cacheKey = `${cfg.baseUrl}::${zoneId}`;
+  const cached = pathaoAreasCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.data;
+  }
+  try {
+    const res = await pathaoFetch(cfg, `/aladdin/api/v1/zones/${zoneId}/area-list`, {
+      method: 'GET',
+    });
+    if (!res.ok) return cached?.data || [];
+    const rawList =
+      ((res.data.data as { data?: unknown[] } | undefined)?.data as unknown[] | undefined) || [];
+    const list: PathaoAreaItem[] = rawList
+      .map((item) => {
+        const rec = item as Record<string, unknown>;
+        return {
+          area_id: Number(rec.area_id || 0),
+          area_name: String(rec.area_name || '').trim(),
+        };
+      })
+      .filter((a) => a.area_id > 0 && Boolean(a.area_name));
+    if (list.length > 0) {
+      pathaoAreasCache.set(cacheKey, {
+        expiresAt: Date.now() + PATHAO_DIRECTORY_TTL_MS,
+        data: list,
+      });
+    }
+    return list;
+  } catch {
+    return cached?.data || [];
+  }
+}
+
+const PATHAO_CITY_SPELLING_MAP: Record<string, string[]> = {
+  chattogram: ['chattogram', 'chittagong', 'ctg'],
+  cumilla: ['cumilla', 'comilla'],
+  bogura: ['bogura', 'bogra'],
+  jashore: ['jashore', 'jessore'],
+  barishal: ['barishal', 'barisal'],
+  chapainawabganj: ['chapainawabganj', 'chapai nawabganj', 'nawabganj'],
+  coxsbazar: ["cox's bazar", 'coxs bazar', 'coxsbazar'],
+};
+
+function findBestPathaoCity(
+  cities: PathaoCityItem[],
+  districtOrText: string
+): PathaoCityItem | null {
+  const norm = normalizeLocationToken(districtOrText);
+  if (!norm || cities.length === 0) return null;
+
+  const aliases = [norm];
+  for (const [canon, alts] of Object.entries(PATHAO_CITY_SPELLING_MAP)) {
+    if (alts.some((a) => normalizeLocationToken(a) === norm) || canon === norm) {
+      for (const a of alts) aliases.push(normalizeLocationToken(a));
+    }
+  }
+
+  for (const alias of aliases) {
+    const exact = cities.find((c) => normalizeLocationToken(c.city_name) === alias);
+    if (exact) return exact;
+  }
+  for (const alias of aliases) {
+    const partial = cities.find((c) => {
+      const cn = normalizeLocationToken(c.city_name);
+      return cn.includes(alias) || alias.includes(cn);
+    });
+    if (partial) return partial;
+  }
+  return null;
+}
+
+function findBestPathaoZone(
+  zones: PathaoZoneItem[],
+  rawAddress: string,
+  hintZone: string | null,
+  hintArea: string | null
+): PathaoZoneItem | null {
+  if (zones.length === 0) return null;
+  const normAddr = normalizeLocationToken(rawAddress);
+  const normHintZone = normalizeLocationToken(hintZone || '');
+  const normHintArea = normalizeLocationToken(hintArea || '');
+
+  let best: PathaoZoneItem | null = null;
+  let bestScore = 0;
+
+  for (const z of zones) {
+    const zn = normalizeLocationToken(z.zone_name);
+    if (!zn) continue;
+    let score = 0;
+
+    // Direct match of full Pathao zone name in raw address
+    if (containsLocationPhrase(normAddr, zn)) {
+      score = Math.max(score, 300 + zn.length);
+    }
+
+    // Sub-tokens of Pathao zone name (e.g. "Badda & Aftabnagar" or "Uttara Sector 1-14")
+    const parts = zn.split(' ').filter((w) => w.length >= 3 && !['zone', 'sadar', 'upazila', 'thana', 'city', 'and', 'road', 'sector'].includes(w));
+    if (parts.length > 0 && parts.every((p) => containsLocationPhrase(normAddr, p))) {
+      score = Math.max(score, 260 + zn.length);
+    } else {
+      for (const part of parts) {
+        if (containsLocationPhrase(normAddr, part)) {
+          score = Math.max(score, 170 + part.length);
+        }
+      }
+    }
+
+    // Match against local parsed zone or area hint (e.g. Shamsul Haque Khan -> Demra / Matuail)
+    if (normHintZone) {
+      if (zn === normHintZone) {
+        score = Math.max(score, 280 + zn.length);
+      } else {
+        const hintParts = normHintZone.split(' ').filter((w) => w.length >= 3);
+        for (const hp of hintParts) {
+          if (containsLocationPhrase(zn, hp) || zn === hp) {
+            score = Math.max(score, 220 + hp.length);
+          }
+        }
+      }
+    }
+    if (normHintArea && (zn === normHintArea || containsLocationPhrase(zn, normHintArea))) {
+      score = Math.max(score, 230 + normHintArea.length);
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = z;
+    }
+  }
+
+  return bestScore > 0 ? best : null;
+}
+
+function findBestPathaoArea(
+  areas: PathaoAreaItem[],
+  rawAddress: string,
+  hintArea: string | null
+): PathaoAreaItem | null {
+  if (areas.length === 0) return null;
+  const normAddr = normalizeLocationToken(rawAddress);
+  const normHintArea = normalizeLocationToken(hintArea || '');
+
+  let best: PathaoAreaItem | null = null;
+  let bestScore = 0;
+
+  for (const a of areas) {
+    const an = normalizeLocationToken(a.area_name);
+    if (!an) continue;
+    let score = 0;
+
+    if (containsLocationPhrase(normAddr, an)) {
+      score = Math.max(score, 300 + an.length);
+    }
+    if (normHintArea) {
+      if (an === normHintArea) {
+        score = Math.max(score, 280 + an.length);
+      } else if (an.includes(normHintArea) || normHintArea.includes(an)) {
+        score = Math.max(score, 200 + Math.min(an.length, normHintArea.length));
+      }
+    }
+    const words = an.split(' ').filter((w) => w.length >= 4 && !['road', 'lane', 'block', 'sector', 'house', 'school', 'college', 'bazar'].includes(w));
+    for (const w of words) {
+      if (containsLocationPhrase(normAddr, w)) {
+        score = Math.max(score, 120 + w.length);
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = a;
+    }
+  }
+
+  return bestScore > 0 ? best : null;
+}
+
 async function resolvePathaoCityIdByDistrict(
   cfg: PathaoMerchantConfig,
   districtName: string
 ): Promise<number | null> {
   if (!districtName.trim()) return null;
-  try {
-    const res = await pathaoFetch(cfg, '/aladdin/api/v1/city-list', { method: 'GET' });
-    if (!res.ok) return null;
-    const list =
-      ((res.data.data as { data?: Array<{ city_id?: number; city_name?: string }> } | undefined)
-        ?.data as Array<{ city_id?: number; city_name?: string }> | undefined) || [];
-    const target = districtName.trim().toLowerCase();
-    const match = list.find(
-      (c) =>
-        String(c.city_name || '').trim().toLowerCase() === target ||
-        String(c.city_name || '').trim().toLowerCase().includes(target) ||
-        target.includes(String(c.city_name || '').trim().toLowerCase())
-    );
-    return match?.city_id ? Number(match.city_id) : null;
-  } catch {
-    return null;
+  const list = await getCachedPathaoCities(cfg);
+  const match = findBestPathaoCity(list, districtName);
+  return match?.city_id || null;
+}
+
+function formatPathaoValidationError(data: Record<string, unknown>, fallback: string): string {
+  const baseMessage = String(data.message || '').trim() || fallback;
+  const errors = data.errors;
+  if (!errors || typeof errors !== 'object') {
+    return baseMessage;
   }
+  const fieldMsgs: string[] = [];
+  for (const [field, val] of Object.entries(errors as Record<string, unknown>)) {
+    if (Array.isArray(val) && val.length > 0) {
+      fieldMsgs.push(`${field.replace(/_/g, ' ')}: ${String(val[0])}`);
+    } else if (typeof val === 'string' && val.trim()) {
+      fieldMsgs.push(`${field.replace(/_/g, ' ')}: ${val.trim()}`);
+    }
+  }
+  if (fieldMsgs.length === 0) return baseMessage;
+  return `${baseMessage} (${fieldMsgs.slice(0, 3).join('; ')})`;
+}
+
+const pathaoPricePlanCache = new Map<
+  string,
+  { expiresAt: number; payload: ReturnType<typeof parsePathaoPricePlanPayload> }
+>();
+const pathaoOrderSyncCache = new Map<
+  string,
+  {
+    expiresAt: number;
+    billing: ReturnType<typeof parsePathaoOrderBillingPayload>;
+  }
+>();
+
+async function fetchMergedPathaoOrderDetail(
+  cfg: PathaoMerchantConfig,
+  consignmentId: string,
+  options?: { forceRefresh?: boolean }
+) {
+  const cleanId = consignmentId.trim();
+  const cacheKey = `${cfg.baseUrl}::${cfg.username.toLowerCase()}::${cleanId.toLowerCase()}`;
+  if (!options?.forceRefresh) {
+    const cached = pathaoOrderSyncCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return { ok: true as const, status: 200, billing: { ...cached.billing }, error: '' };
+    }
+  }
+
+  const hermesRes = await pathaoFetch(
+    cfg,
+    `/aladdin/api/v1/orders/${encodeURIComponent(cleanId)}/info`,
+    { method: 'GET' }
+  );
+  const hermesParsed = hermesRes.ok
+    ? parsePathaoOrderBillingPayload(hermesRes.data, cleanId)
+    : null;
+
+  // Query Merchant Portal endpoint as well when we have username/password (production)
+  // because Hermes /info often omits full delivery_fee / cod_fee / return_fee billing fields.
+  let portalParsed: ReturnType<typeof parsePathaoOrderBillingPayload> | null = null;
+  if (cfg.environment === 'production' && cfg.username && cfg.password) {
+    portalParsed = await lookupPathaoConsignmentPortalDetail(
+      cleanId,
+      {
+        username: cfg.username,
+        password: cfg.password,
+        clientId: cfg.clientId,
+        clientSecret: cfg.clientSecret,
+        environment: cfg.environment,
+      },
+      { forceRefresh: options?.forceRefresh }
+    );
+  }
+
+  if (!hermesParsed && !portalParsed) {
+    return {
+      ok: false as const,
+      status: hermesRes.status || 404,
+      billing: null,
+      error:
+        (hermesRes.data?.message as string) ||
+        'Unable to fetch Pathao parcel status or billing.',
+    };
+  }
+
+  const deliveryFee =
+    portalParsed && portalParsed.deliveryFee > 0
+      ? portalParsed.deliveryFee
+      : hermesParsed?.deliveryFee || 0;
+  const codFee =
+    portalParsed && portalParsed.codFee > 0
+      ? portalParsed.codFee
+      : hermesParsed?.codFee || 0;
+  const returnFee =
+    portalParsed && portalParsed.returnFee > 0
+      ? portalParsed.returnFee
+      : hermesParsed?.returnFee || 0;
+  const additionalCharge =
+    portalParsed && portalParsed.additionalCharge > 0
+      ? portalParsed.additionalCharge
+      : hermesParsed?.additionalCharge || 0;
+  const discount =
+    portalParsed && portalParsed.discount > 0
+      ? portalParsed.discount
+      : hermesParsed?.discount || 0;
+  const totalFee =
+    portalParsed && portalParsed.totalFee > 0
+      ? portalParsed.totalFee
+      : hermesParsed?.totalFee || 0;
+
+  const merged = {
+    consignmentId:
+      hermesParsed?.consignmentId || portalParsed?.consignmentId || cleanId,
+    orderStatus:
+      hermesParsed?.orderStatus && hermesParsed.orderStatus !== 'Pending'
+        ? hermesParsed.orderStatus
+        : portalParsed?.orderStatus || hermesParsed?.orderStatus || 'Pending',
+    orderStatusSlug:
+      hermesParsed?.orderStatusSlug || portalParsed?.orderStatusSlug || '',
+    deliveryFee,
+    codFee,
+    returnFee,
+    additionalCharge,
+    discount,
+    totalFee,
+    amountToCollect:
+      portalParsed?.amountToCollect || hermesParsed?.amountToCollect || 0,
+    collectedAmount:
+      portalParsed?.collectedAmount || hermesParsed?.collectedAmount || 0,
+    updatedAt: hermesParsed?.updatedAt || portalParsed?.updatedAt || '',
+    hasBillingBreakdown: Boolean(
+      portalParsed?.hasBillingBreakdown || hermesParsed?.hasBillingBreakdown || totalFee > 0
+    ),
+  };
+
+  if (pathaoOrderSyncCache.size >= 600) {
+    const oldest = pathaoOrderSyncCache.keys().next().value;
+    if (oldest) pathaoOrderSyncCache.delete(oldest);
+  }
+  pathaoOrderSyncCache.set(cacheKey, {
+    expiresAt: Date.now() + 5 * 60 * 1000,
+    billing: { ...merged },
+  });
+
+  return { ok: true as const, status: 200, billing: merged, error: '' };
 }
 
 function normalizeIncomingWebsitePayload(raw: Record<string, unknown>) {
@@ -1151,7 +1579,10 @@ async function startServer() {
 
       if (!result.ok) {
         res.status(result.status).json({
-          error: (result.data.message as string) || 'Pathao rejected the parcel request.',
+          error: formatPathaoValidationError(
+            result.data,
+            'Pathao rejected the parcel request.'
+          ),
           details: result.data,
         });
         return;
@@ -1261,25 +1692,35 @@ async function startServer() {
         res.status(503).json({ error: 'Pathao credentials not configured for tracking.' });
         return;
       }
-      const result = await pathaoFetch(
-        cfg,
-        `/aladdin/api/v1/orders/${encodeURIComponent(parcel.consignmentId)}/info`,
-        { method: 'GET' }
-      );
-      if (!result.ok) {
-        res.status(result.status).json({
-          error: (result.data.message as string) || 'Unable to fetch Pathao parcel info.',
-        });
+      const forceRefresh = String(req.query.refresh || '') === '1';
+      const detail = await fetchMergedPathaoOrderDetail(cfg, parcel.consignmentId, {
+        forceRefresh,
+      });
+      if (!detail.ok || !detail.billing) {
+        res.status(detail.status).json({ error: detail.error });
         return;
       }
-      const info = (result.data.data || {}) as {
-        consignment_id?: string;
-        order_status?: string;
-        order_status_slug?: string;
-      };
+      const b = detail.billing;
+      const nextParcels = await updatePathaoParcelStatusInDb(
+        authed.uid,
+        parcel.id,
+        b.orderStatus || parcel.orderStatus,
+        b.totalFee > 0 ? b.totalFee : undefined
+      );
       res.json({
-        consignment_id: info.consignment_id || parcel.consignmentId,
-        order_status: info.order_status || info.order_status_slug || parcel.orderStatus,
+        consignment_id: b.consignmentId,
+        order_status: b.orderStatus || parcel.orderStatus,
+        order_status_slug: b.orderStatusSlug,
+        delivery_fee: b.deliveryFee,
+        cod_fee: b.codFee,
+        return_fee: b.returnFee,
+        total_fee: b.totalFee,
+        has_billing_breakdown: b.hasBillingBreakdown,
+        mapped_customer_status: mapPathaoStatusToCustomerStatus(
+          b.orderStatusSlug || b.orderStatus
+        ),
+        updated_at: b.updatedAt,
+        pathaoParcels: nextParcels,
       });
     } catch (err) {
       res.status(500).json({
@@ -1354,15 +1795,8 @@ async function startServer() {
       res.json({ cities: [] });
       return;
     }
-    try {
-      const result = await pathaoFetch(cfg, '/aladdin/api/v1/city-list', { method: 'GET' });
-      const cities =
-        ((result.data.data as { data?: unknown[] } | undefined)?.data as unknown[] | undefined) ||
-        [];
-      res.json({ cities });
-    } catch {
-      res.json({ cities: [] });
-    }
+    const cities = await getCachedPathaoCities(cfg);
+    res.json({ cities });
   });
 
   app.get('/api/pathao/cities/:cityId/zones', requireAuth, async (req, res) => {
@@ -1372,17 +1806,8 @@ async function startServer() {
       res.json({ zones: [] });
       return;
     }
-    try {
-      const result = await pathaoFetch(cfg, `/aladdin/api/v1/cities/${cityId}/zone-list`, {
-        method: 'GET',
-      });
-      const zones =
-        ((result.data.data as { data?: unknown[] } | undefined)?.data as unknown[] | undefined) ||
-        [];
-      res.json({ zones });
-    } catch {
-      res.json({ zones: [] });
-    }
+    const zones = await getCachedPathaoZones(cfg, cityId);
+    res.json({ zones });
   });
 
   app.get('/api/pathao/zones/:zoneId/areas', requireAuth, async (req, res) => {
@@ -1392,17 +1817,249 @@ async function startServer() {
       res.json({ areas: [] });
       return;
     }
+    const areas = await getCachedPathaoAreas(cfg, zoneId);
+    res.json({ areas });
+  });
+
+  app.post('/api/pathao/price-plan', requireAuth, async (req, res) => {
     try {
-      const result = await pathaoFetch(cfg, `/aladdin/api/v1/zones/${zoneId}/area-list`, {
-        method: 'GET',
+      const body = (req.body || {}) as {
+        integrationId?: unknown;
+        store_id?: unknown;
+        item_type?: unknown;
+        delivery_type?: unknown;
+        item_weight?: unknown;
+        recipient_city?: unknown;
+        recipient_zone?: unknown;
+        amount_to_collect?: unknown;
+      };
+      const requestedIntegrationId = String(body.integrationId || '').trim() || undefined;
+      const cfg = await resolvePathaoConfig(req, requestedIntegrationId);
+      if (!cfg.configured) {
+        res.status(503).json({
+          error: 'Pathao Merchant API credentials are not configured for price estimation.',
+        });
+        return;
+      }
+
+      const storeId = Number(body.store_id || cfg.defaultStoreId || 0);
+      const cityId = Number(body.recipient_city || 0);
+      const zoneId = Number(body.recipient_zone || 0);
+      const itemType = Number(body.item_type) === 1 ? 1 : 2;
+      const deliveryType = Number(body.delivery_type) === 12 ? 12 : 48;
+      const itemWeight = Math.max(0.1, Math.min(500, Number(body.item_weight) || 0.5));
+      const amountToCollect = Math.max(0, Math.round(Number(body.amount_to_collect) || 0));
+
+      if (!Number.isFinite(cityId) || cityId <= 0 || !Number.isFinite(zoneId) || zoneId <= 0) {
+        res.status(400).json({ error: 'Valid Pathao City and Zone are required for delivery quote.' });
+        return;
+      }
+
+      const cacheKey = `${cfg.baseUrl}::${storeId}::${cityId}::${zoneId}::${itemType}::${deliveryType}::${itemWeight}::${amountToCollect}`;
+      const cached = pathaoPricePlanCache.get(cacheKey);
+      if (cached && Date.now() < cached.expiresAt) {
+        res.json(cached.payload);
+        return;
+      }
+
+      const result = await pathaoFetch(cfg, '/aladdin/api/v1/merchant/price-plan', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(storeId > 0 ? { store_id: storeId } : {}),
+          item_type: itemType,
+          delivery_type: deliveryType,
+          item_weight: itemWeight,
+          recipient_city: cityId,
+          recipient_zone: zoneId,
+        }),
       });
-      const areas =
-        ((result.data.data as { data?: unknown[] } | undefined)?.data as unknown[] | undefined) ||
-        [];
-      res.json({ areas });
-    } catch {
-      res.json({ areas: [] });
+
+      if (!result.ok) {
+        res.status(result.status).json({
+          error: formatPathaoValidationError(
+            result.data,
+            'Unable to fetch delivery quote from Pathao.'
+          ),
+        });
+        return;
+      }
+
+      const parsed = parsePathaoPricePlanPayload(result.data, amountToCollect);
+      if (pathaoPricePlanCache.size >= 400) {
+        const oldest = pathaoPricePlanCache.keys().next().value;
+        if (oldest) pathaoPricePlanCache.delete(oldest);
+      }
+      pathaoPricePlanCache.set(cacheKey, {
+        expiresAt: Date.now() + 2 * 60 * 1000,
+        payload: parsed,
+      });
+
+      res.json(parsed);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to estimate Pathao delivery charge.',
+      });
     }
+  });
+
+  app.post('/api/pathao/parse-address', requireAuth, async (req, res) => {
+    const body = (req.body || {}) as { address?: unknown; integrationId?: unknown };
+    const rawAddress = String(body.address || '').trim();
+    const requestedIntegrationId = String(body.integrationId || '').trim() || undefined;
+
+    if (rawAddress.length < 3) {
+      res.json({
+        district: null,
+        zone: null,
+        area: null,
+        cityId: 0,
+        zoneId: 0,
+        areaId: 0,
+        matched: false,
+        source: 'local',
+      });
+      return;
+    }
+
+    const { parseBdAddressDetails, BD_DISTRICT_ALIASES } = await import('./src/lib/bdLocations.ts');
+    const localParsed = parseBdAddressDetails(rawAddress);
+    let district = localParsed.district;
+    let zone = localParsed.zone;
+    let area = localParsed.area;
+    let cityId = 0;
+    let zoneId = 0;
+    let areaId = 0;
+    let source: 'pathao' | 'local' = 'local';
+
+    const cfg = await resolvePathaoConfig(req, requestedIntegrationId);
+    if (cfg.configured) {
+      // 1. Try Pathao address-parser endpoint if supported by this Pathao account
+      try {
+        const result = await pathaoFetch(cfg, '/aladdin/api/v1/address-parser', {
+          method: 'POST',
+          body: JSON.stringify({ address: rawAddress }),
+        });
+        if (result.ok) {
+          const rawRoot = (result.data?.data as Record<string, unknown> | undefined) ||
+            (result.data as Record<string, unknown> | undefined) ||
+            {};
+          const payload =
+            (rawRoot.address as Record<string, unknown> | undefined) || rawRoot;
+          const pCityId = Number(payload.city_id || payload.district_id || 0);
+          const pZoneId = Number(payload.zone_id || 0);
+          const pAreaId = Number(payload.area_id || 0);
+          const pCityName = String(
+            payload.city_name || payload.district_name || payload.city || ''
+          ).trim();
+          const pZoneName = String(payload.zone_name || payload.zone || '').trim();
+          const pAreaName = String(payload.area_name || payload.area || '').trim();
+
+          if (pCityId > 0) {
+            cityId = pCityId;
+            source = 'pathao';
+          }
+          if (pZoneId > 0) {
+            zoneId = pZoneId;
+            source = 'pathao';
+          }
+          if (pAreaId > 0) {
+            areaId = pAreaId;
+            source = 'pathao';
+          }
+          if (pCityName) {
+            district = BD_DISTRICT_ALIASES[pCityName.toLowerCase()] || pCityName;
+            source = 'pathao';
+          }
+          if (pZoneName) {
+            zone = pZoneName;
+            source = 'pathao';
+          }
+          if (pAreaName) {
+            area = pAreaName;
+            source = 'pathao';
+          }
+        }
+      } catch {
+        // Proceed to Pathao City/Zone/Area live directory matching below
+      }
+
+      // 2. Match & canonicalize against Pathao's cached City -> Zone -> Area hierarchy
+      try {
+        const cities = await getCachedPathaoCities(cfg);
+        if (cities.length > 0) {
+          let matchedCity: PathaoCityItem | null =
+            cityId > 0 ? cities.find((c) => c.city_id === cityId) || null : null;
+
+          if (!matchedCity && (district || localParsed.district)) {
+            matchedCity = findBestPathaoCity(cities, String(district || localParsed.district));
+          }
+          if (!matchedCity) {
+            const normAddr = normalizeLocationToken(rawAddress);
+            matchedCity =
+              cities.find((c) => containsLocationPhrase(normAddr, normalizeLocationToken(c.city_name))) ||
+              null;
+          }
+
+          if (matchedCity) {
+            cityId = matchedCity.city_id;
+            district =
+              BD_DISTRICT_ALIASES[matchedCity.city_name.toLowerCase()] || matchedCity.city_name;
+            source = 'pathao';
+
+            const zones = await getCachedPathaoZones(cfg, matchedCity.city_id);
+            if (zones.length > 0) {
+              let matchedZone: PathaoZoneItem | null =
+                zoneId > 0 ? zones.find((z) => z.zone_id === zoneId) || null : null;
+
+              if (!matchedZone) {
+                matchedZone = findBestPathaoZone(
+                  zones,
+                  rawAddress,
+                  zone || localParsed.zone,
+                  area || localParsed.area
+                );
+              }
+
+              if (matchedZone) {
+                zoneId = matchedZone.zone_id;
+                zone = matchedZone.zone_name;
+                source = 'pathao';
+
+                const areas = await getCachedPathaoAreas(cfg, matchedZone.zone_id);
+                if (areas.length > 0) {
+                  let matchedArea: PathaoAreaItem | null =
+                    areaId > 0 ? areas.find((a) => a.area_id === areaId) || null : null;
+                  if (!matchedArea) {
+                    matchedArea = findBestPathaoArea(
+                      areas,
+                      rawAddress,
+                      area || localParsed.area
+                    );
+                  }
+                  if (matchedArea) {
+                    areaId = matchedArea.area_id;
+                    area = matchedArea.area_name;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Keep best available values
+      }
+    }
+
+    res.json({
+      district,
+      zone,
+      area,
+      cityId,
+      zoneId,
+      areaId,
+      matched: Boolean(district || zone || area || cityId || zoneId || areaId),
+      source,
+    });
   });
 
   app.post('/api/pathao/orders', enforceCsrfHeader, requireAuth, async (req, res) => {
@@ -1500,9 +2157,10 @@ async function startServer() {
 
       if (!result.ok) {
         res.status(result.status).json({
-          error:
-            (result.data.message as string) ||
-            'Pathao rejected the parcel request.',
+          error: formatPathaoValidationError(
+            result.data,
+            'Pathao rejected the parcel request.'
+          ),
           details: result.data,
         });
         return;
@@ -1550,32 +2208,48 @@ async function startServer() {
     }
 
     try {
-      const result = await pathaoFetch(
-        cfg,
-        `/aladdin/api/v1/orders/${encodeURIComponent(consignmentId)}/info`,
-        { method: 'GET' }
-      );
-      if (!result.ok) {
-        res.status(result.status).json({
-          error:
-            (result.data.message as string) ||
-            'Unable to fetch Pathao parcel info.',
-          details: result.data,
+      const authed = (req as AuthedRequest).authUser!;
+      const forceRefresh = String(req.query.refresh || '') === '1';
+      const detail = await fetchMergedPathaoOrderDetail(cfg, consignmentId, { forceRefresh });
+      if (!detail.ok || !detail.billing) {
+        res.status(detail.status).json({
+          error: detail.error || 'Unable to fetch Pathao parcel info.',
         });
         return;
       }
 
-      const info = (result.data.data || {}) as {
-        consignment_id?: string;
-        order_status?: string;
-        order_status_slug?: string;
-        updated_at?: string;
-      };
+      const b = detail.billing;
+      const matchedParcel = await findPathaoParcelForLookupInDb(authed.uid, {
+        consignmentId: b.consignmentId,
+      });
+      let updatedParcels: Awaited<ReturnType<typeof listPathaoParcelsInDb>> | undefined;
+      if (matchedParcel) {
+        updatedParcels = await updatePathaoParcelStatusInDb(
+          authed.uid,
+          matchedParcel.id,
+          b.orderStatus || matchedParcel.orderStatus,
+          b.totalFee > 0 ? b.totalFee : undefined
+        );
+      }
 
       res.json({
-        consignment_id: info.consignment_id || consignmentId,
-        order_status: info.order_status || info.order_status_slug || 'Pending',
-        updated_at: info.updated_at || '',
+        consignment_id: b.consignmentId,
+        order_status: b.orderStatus || 'Pending',
+        order_status_slug: b.orderStatusSlug,
+        delivery_fee: b.deliveryFee,
+        cod_fee: b.codFee,
+        return_fee: b.returnFee,
+        additional_charge: b.additionalCharge,
+        discount: b.discount,
+        total_fee: b.totalFee,
+        amount_to_collect: b.amountToCollect,
+        collected_amount: b.collectedAmount,
+        has_billing_breakdown: b.hasBillingBreakdown,
+        mapped_customer_status: mapPathaoStatusToCustomerStatus(
+          b.orderStatusSlug || b.orderStatus
+        ),
+        updated_at: b.updatedAt,
+        ...(updatedParcels ? { pathaoParcels: updatedParcels } : {}),
       });
     } catch (err) {
       res.status(500).json({
@@ -1583,6 +2257,209 @@ async function startServer() {
           err instanceof Error
             ? err.message
             : 'Unable to fetch parcel tracking from Pathao.',
+      });
+    }
+  });
+
+  app.post('/api/pathao/sync-trackable', requireAuth, async (req, res) => {
+    try {
+      const authed = (req as AuthedRequest).authUser!;
+      const body = (req.body || {}) as {
+        businessId?: unknown;
+        customerIds?: unknown;
+        forceRefresh?: unknown;
+        maxUncached?: unknown;
+      };
+      const businessIdFilter = String(body.businessId || '').trim();
+      const forceRefresh = Boolean(body.forceRefresh);
+      const maxUncached = Math.max(
+        1,
+        Math.min(25, Number(body.maxUncached) || 20)
+      );
+      const customerIdFilter = Array.isArray(body.customerIds)
+        ? new Set(body.customerIds.map((id) => String(id).trim()).filter(Boolean))
+        : null;
+
+      const [allParcels, allCustomers] = await Promise.all([
+        listPathaoParcelsInDb(authed.uid),
+        listCustomersInDb(authed.uid),
+      ]);
+
+      const customerById = new Map(allCustomers.map((c) => [c.id, c]));
+      const parcelsWithConsignment = allParcels
+        .filter((p) => {
+          if (!p.consignmentId || !p.consignmentId.trim()) return false;
+          if ((p.courierProvider || 'pathao').toLowerCase() !== 'pathao') return false;
+          if (businessIdFilter && (p.businessId || '') !== businessIdFilter) return false;
+          if (customerIdFilter && (!p.customerId || !customerIdFilter.has(p.customerId))) {
+            return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const ca = a.customerId ? customerById.get(a.customerId) : undefined;
+          const cb = b.customerId ? customerById.get(b.customerId) : undefined;
+          const ta = ca && isCustomerStatusTrackable(ca.orderStatus) ? 1 : 0;
+          const tb = cb && isCustomerStatusTrackable(cb.orderStatus) ? 1 : 0;
+          if (ta !== tb) return tb - ta;
+          const timeA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+          const timeB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+          return timeB - timeA;
+        });
+
+      const cfg = await resolvePathaoConfig(req);
+      if (!cfg.configured) {
+        res.json({
+          configured: false,
+          checkedCount: 0,
+          updatedParcelsCount: 0,
+          rateLimited: false,
+          suggestions: [],
+        });
+        return;
+      }
+
+      let uncachedCount = 0;
+      let checkedCount = 0;
+      let updatedParcelsCount = 0;
+      let rateLimited = false;
+      let latestParcels = allParcels;
+
+      const suggestions: Array<{
+        customerId: string;
+        parcelId: string;
+        consignmentId: string;
+        customerName: string;
+        customerPhone: string;
+        currentCustomerStatus: string;
+        suggestedCustomerStatus: string | null;
+        pathaoRawStatus: string;
+        currentActualDeliveryCharge: number | null;
+        customerDeliveryCharge: number;
+        extractedTotalFee: number;
+        deliveryFee: number;
+        codFee: number;
+        returnFee: number;
+        hasBillingBreakdown: boolean;
+        statusChanged: boolean;
+        feeChanged: boolean;
+        isTrackable: boolean;
+        updatedAt: string;
+      }> = [];
+
+      const seenConsignments = new Set<string>();
+      for (const parcel of parcelsWithConsignment) {
+        const cid = parcel.consignmentId.trim();
+        if (seenConsignments.has(cid.toLowerCase())) continue;
+        seenConsignments.add(cid.toLowerCase());
+
+        const linkedCustomer = parcel.customerId ? customerById.get(parcel.customerId) : undefined;
+        const isTrackable = linkedCustomer
+          ? isCustomerStatusTrackable(linkedCustomer.orderStatus)
+          : true;
+
+        // Skip querying finalized orders during auto-sync unless explicitly requested via customerIds/forceRefresh
+        if (!forceRefresh && !customerIdFilter && linkedCustomer && !isTrackable) {
+          continue;
+        }
+
+        const cfgForParcel =
+          parcel.courierIntegrationId && parcel.courierIntegrationId !== cfg.integrationId
+            ? await resolvePathaoConfig(req, parcel.courierIntegrationId)
+            : cfg;
+        if (!cfgForParcel.configured) continue;
+
+        const cacheKey = `${cfgForParcel.baseUrl}::${cfgForParcel.username.toLowerCase()}::${cid.toLowerCase()}`;
+        const hasCache = !forceRefresh && pathaoOrderSyncCache.has(cacheKey);
+        if (!hasCache) {
+          if (uncachedCount >= maxUncached) break;
+          uncachedCount += 1;
+        }
+
+        const detail = await fetchMergedPathaoOrderDetail(cfgForParcel, cid, {
+          forceRefresh,
+        });
+        if (!detail.ok || !detail.billing) {
+          if (detail.status === 429) {
+            rateLimited = true;
+            break;
+          }
+          continue;
+        }
+
+        checkedCount += 1;
+        const b = detail.billing;
+        const nextParcelFee = b.totalFee > 0 ? b.totalFee : Number(parcel.deliveryFee) || 0;
+        if (
+          b.orderStatus !== parcel.orderStatus ||
+          Math.abs(nextParcelFee - (Number(parcel.deliveryFee) || 0)) > 0.01
+        ) {
+          latestParcels = await updatePathaoParcelStatusInDb(
+            authed.uid,
+            parcel.id,
+            b.orderStatus || parcel.orderStatus,
+            nextParcelFee > 0 ? nextParcelFee : undefined
+          );
+          updatedParcelsCount += 1;
+        }
+
+        if (!linkedCustomer) continue;
+
+        const currentStatus = String(linkedCustomer.orderStatus || 'pending').trim().toLowerCase();
+        const mappedStatus = mapPathaoStatusToCustomerStatus(
+          b.orderStatusSlug || b.orderStatus,
+          {
+            currentStatus,
+            paidAmount: Number(linkedCustomer.paidAmount) || 0,
+          }
+        );
+        const statusChanged = Boolean(mappedStatus && mappedStatus !== currentStatus);
+        const currentActual =
+          linkedCustomer.actualDeliveryCharge !== undefined &&
+          linkedCustomer.actualDeliveryCharge !== null
+            ? Number(linkedCustomer.actualDeliveryCharge)
+            : null;
+        const extractedFee = b.totalFee > 0 ? b.totalFee : nextParcelFee;
+        const feeChanged =
+          extractedFee > 0 &&
+          (currentActual === null || Math.abs(currentActual - extractedFee) > 0.01);
+
+        if (statusChanged || feeChanged) {
+          suggestions.push({
+            customerId: linkedCustomer.id,
+            parcelId: parcel.id,
+            consignmentId: cid,
+            customerName: linkedCustomer.name,
+            customerPhone: linkedCustomer.phone,
+            currentCustomerStatus: currentStatus,
+            suggestedCustomerStatus: mappedStatus,
+            pathaoRawStatus: b.orderStatus || 'Pending',
+            currentActualDeliveryCharge: currentActual,
+            customerDeliveryCharge: Math.max(0, Number(linkedCustomer.deliveryCharge) || 0),
+            extractedTotalFee: extractedFee,
+            deliveryFee: b.deliveryFee,
+            codFee: b.codFee,
+            returnFee: b.returnFee,
+            hasBillingBreakdown: b.hasBillingBreakdown,
+            statusChanged,
+            feeChanged,
+            isTrackable,
+            updatedAt: b.updatedAt || '',
+          });
+        }
+      }
+
+      res.json({
+        configured: true,
+        checkedCount,
+        updatedParcelsCount,
+        rateLimited,
+        suggestions,
+        pathaoParcels: latestParcels,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to sync trackable Pathao orders.',
       });
     }
   });

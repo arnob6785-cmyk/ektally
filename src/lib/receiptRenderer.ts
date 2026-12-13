@@ -1,4 +1,9 @@
 import { CustomerReceiptFormValues } from './validators/schemas';
+import { encodeCode128Bars } from './barcode';
+import {
+  resolveFontScaleFactor,
+  resolveLogoScaleFactor,
+} from './receiptSizing';
 import { formatMoney, resolveReceiptLogoUrl, triggerBlobDownload } from './utils';
 
 function loadLogoImage(src: string): Promise<HTMLImageElement | null> {
@@ -62,60 +67,205 @@ function resolveFontStack(textStyle: CustomerReceiptFormValues['textStyle']): st
   }
 }
 
-function computeBarcodePattern(code: string): number[] {
-  const safe = (code || 'EKTALLY-PARCEL').trim();
-  const bars: number[] = [3, 1, 2, 1, 4];
-  for (let i = 0; i < safe.length; i++) {
-    const ch = safe.charCodeAt(i);
-    bars.push(((ch * 7 + i * 3) % 4) + 1);
-    bars.push(((ch * 3 + i * 5) % 3) + 1);
-    bars.push(((ch + i * 7) % 3) + 1);
-  }
-  bars.push(2, 1, 3, 1, 4);
-  return bars;
-}
-
 function drawCanvasBarcode(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   width: number,
   height: number,
-  code: string,
-  barColor: string
+  code: string
 ) {
-  const pattern = computeBarcodePattern(code);
-  const totalUnits = pattern.reduce((a, b) => a + b, 0);
-  const unitW = width / Math.max(1, totalUnits);
-  let cursor = x;
-  ctx.fillStyle = barColor;
-  for (let i = 0; i < pattern.length; i++) {
-    const w = pattern[i] * unitW;
-    if (i % 2 === 0) {
-      ctx.fillRect(cursor, y, Math.max(1, w), height);
-    }
-    cursor += w;
+  const encoded = encodeCode128Bars(code, 10);
+  // Crisp white rounded card with subtle slate border matching ReceiptPreview BarcodeStrip
+  ctx.save();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.roundRect(x, y, width, height, 6);
+  ctx.fill();
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  const innerPadX = 8;
+  const innerPadY = 4;
+  const innerW = Math.max(20, width - innerPadX * 2);
+  const innerH = Math.max(10, height - innerPadY * 2);
+  const unitW = innerW / Math.max(1, encoded.totalWidth);
+
+  ctx.fillStyle = '#09090b';
+  for (const rect of encoded.rects) {
+    const rx = x + innerPadX + rect.x * unitW;
+    const rw = rect.w * unitW;
+    ctx.fillRect(rx, y + innerPadY, Math.max(0.8, rw), innerH);
   }
+  ctx.restore();
+}
+
+function measureBrandLogoBox(
+  receipt: CustomerReceiptFormValues,
+  logoImg: HTMLImageElement | null,
+  targetHeightPx: number,
+  maxWidthPx: number
+): { width: number; height: number } {
+  if (receipt.logoType === 'minimal_text') return { width: 0, height: 0 };
+  if (receipt.logoType === 'uploaded' && logoImg) {
+    const ratio = logoImg.naturalWidth / Math.max(1, logoImg.naturalHeight);
+    let drawH = targetHeightPx;
+    let drawW = Math.round(drawH * ratio);
+    if (drawW > maxWidthPx) {
+      drawW = maxWidthPx;
+      drawH = Math.max(16, Math.round(drawW / Math.max(0.1, ratio)));
+    }
+    return { width: Math.max(16, drawW), height: drawH };
+  }
+  if (receipt.logoType === 'monogram') {
+    return { width: targetHeightPx, height: targetHeightPx };
+  }
+  return { width: 0, height: 0 };
+}
+
+function drawBrandLogoBox(
+  ctx: CanvasRenderingContext2D,
+  lx: number,
+  ly: number,
+  heightPx: number,
+  widthPx: number,
+  receipt: CustomerReceiptFormValues,
+  logoImg: HTMLImageElement | null,
+  accent: string,
+  fontStack: string,
+  skipRoundClip = false
+) {
+  if (receipt.logoType === 'uploaded' && logoImg && widthPx > 0 && heightPx > 0) {
+    ctx.save();
+    if (!skipRoundClip) {
+      ctx.beginPath();
+      ctx.roundRect(lx, ly, widthPx, heightPx, 8);
+      ctx.clip();
+    }
+    ctx.drawImage(logoImg, lx, ly, widthPx, heightPx);
+    ctx.restore();
+  } else if (receipt.logoType === 'monogram') {
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.roundRect(lx, ly, heightPx, heightPx, 8);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `700 ${Math.max(11, Math.round(heightPx * 0.36))}px ${fontStack}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const mono = (
+      receipt.logoText ||
+      receipt.businessName.slice(0, 2) ||
+      'BD'
+    ).toUpperCase();
+    ctx.fillText(mono, lx + heightPx / 2, ly + heightPx / 2 + 1);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+  }
+}
+
+function getTextOnlyCourierLabel(courierName: string): string {
+  const raw = (courierName || 'Pathao Courier').trim();
+  if (/pathao/i.test(raw)) return 'PATHAO';
+  const cleaned = raw.replace(/\s*courier$/i, '').trim();
+  return (cleaned || 'COURIER').toUpperCase();
+}
+
+// Text-only solid colored courier badge (e.g. PATHAO inside accent colored box)
+function drawTextCourierBadge(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  courierName: string,
+  accent: string,
+  monoStack: string,
+  fontSizePx?: number
+) {
+  const label = getTextOnlyCourierLabel(courierName).slice(0, 14);
+  ctx.save();
+  ctx.fillStyle = accent;
+  ctx.beginPath();
+  ctx.roundRect(x, y, width, height, 6);
+  ctx.fill();
+
+  const fontSize = fontSizePx ?? Math.max(12, Math.round(height * 0.48));
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `700 ${fontSize}px ${monoStack}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, x + width / 2, y + height / 2 + 1);
+  ctx.restore();
+}
+
+function drawInlinePrefixLines(
+  ctx: CanvasRenderingContext2D,
+  prefix: string,
+  bodyText: string,
+  x: number,
+  firstBaselineY: number,
+  maxWidth: number,
+  lineHeight: number,
+  prefixFont: string,
+  prefixColor: string,
+  bodyFont: string,
+  bodyColor: string,
+  maxLines = 2
+): number {
+  ctx.font = prefixFont;
+  const prefixW = ctx.measureText(prefix).width;
+  ctx.fillStyle = prefixColor;
+  ctx.fillText(prefix, x, firstBaselineY);
+
+  ctx.font = bodyFont;
+  ctx.fillStyle = bodyColor;
+  const words = (bodyText || 'Packed Goods').split(/\s+/).filter(Boolean);
+  const firstLineAvail = Math.max(40, maxWidth - prefixW);
+
+  let line1 = '';
+  let idx = 0;
+  while (idx < words.length) {
+    const test = line1 ? `${line1} ${words[idx]}` : words[idx];
+    if (ctx.measureText(test).width > firstLineAvail && line1) break;
+    line1 = test;
+    idx++;
+  }
+  ctx.fillText(line1, x + prefixW, firstBaselineY);
+
+  let renderedLines = 1;
+  if (idx < words.length && maxLines > 1) {
+    const remainingText = words.slice(idx).join(' ');
+    const extraLines = wrapText(ctx, remainingText, maxWidth).slice(0, maxLines - 1);
+    extraLines.forEach((line, i) => {
+      ctx.fillText(line, x, firstBaselineY + (i + 1) * lineHeight);
+    });
+    renderedLines += extraLines.length;
+  }
+  return renderedLines;
 }
 
 async function renderStickerToCanvas(
   receipt: CustomerReceiptFormValues
 ): Promise<HTMLCanvasElement> {
+  const is2x3 = receipt.paperStyle === 'sticker_2x3';
   const is3x2 = receipt.paperStyle === 'sticker_3x2';
   const isMini58 = receipt.paperStyle === 'thermal_58mm';
   const isDark = receipt.paperStyle === 'dark_luxury';
 
-  const scaleFactor =
-    receipt.fontSizeScale === 'sm' ? 0.92 : receipt.fontSizeScale === 'lg' ? 1.1 : 1;
-  const sz = (n: number) => Math.round(n * scaleFactor);
+  const scaleFactor = resolveFontScaleFactor(receipt.fontSizeScale);
+  const logoScale = resolveLogoScaleFactor(receipt.logoSize);
+  const isDenseFont = scaleFactor > 1.15;
+  const logoPos = receipt.logoPosition || 'left';
 
   const fontStack = resolveFontStack(receipt.textStyle);
   const monoStack = '"JetBrains Mono", ui-monospace, monospace';
 
   const bg = isDark ? '#09090b' : '#ffffff';
   const surface = isDark ? '#18181b' : '#f8fafc';
-  const border = isDark ? '#3f3f46' : '#0f172a';
-  const subtleBorder = isDark ? '#27272a' : '#cbd5e1';
+  const border = isDark ? '#52525b' : '#0f172a';
+  const subtleBorder = isDark ? '#27272a' : '#e2e8f0';
   const ink = isDark ? '#f4f4f5' : '#0f172a';
   const muted = isDark ? '#a1a1aa' : '#475569';
   const accent = /^#[0-9a-fA-F]{6}$/.test(receipt.accentColor)
@@ -128,11 +278,16 @@ async function renderStickerToCanvas(
     : '#f8fafc';
   const headerIsDark = isDarkHex(headerBg);
   const headerInk = headerIsDark ? '#f4f4f5' : '#0f172a';
-  const headerMuted = headerIsDark ? '#a1a1aa' : '#475569';
+  const headerMuted = headerIsDark ? '#d4d4d8' : '#334155';
 
   const resolvedLogoSrc = resolveReceiptLogoUrl(receipt.logoDataUrl, headerIsDark);
   const logoImg =
     receipt.logoType === 'uploaded' ? await loadLogoImage(resolvedLogoSrc) : null;
+  const hasVisibleLogo =
+    (receipt.logoType === 'uploaded' && Boolean(logoImg)) ||
+    receipt.logoType === 'monogram';
+  const trimmedBizName = (receipt.businessName || '').trim();
+  const trimmedBizPhone = (receipt.businessPhone || '').trim();
 
   const orderIdLabel = receipt.pathaoOrderId?.trim() || receipt.receiptNumber;
   const consignmentLabel = receipt.pathaoConsignmentId?.trim() || receipt.receiptNumber;
@@ -153,14 +308,186 @@ async function renderStickerToCanvas(
     .filter(Boolean)
     .join(' · ');
   const itemSummary = receipt.items
+    .map((it) => `${it.name || 'Item'}×${it.qty}`)
+    .join(', ');
+  const itemSummarySpaced = receipt.items
     .map((it) => `${it.name || 'Item'} ×${it.qty}`)
     .join(', ');
 
-  if (is3x2) {
-    // Crisp 3" x 2" compact landscape shipping sticker (900 x 600)
-    const width = 900;
-    const height = 600;
-    const pad = 28;
+  if (is2x3) {
+    // Fixed 50x75mm / 2" x 3" Portrait Thermal Sticker (always 600 x 900 px = exact 1.875x of 320x480 preview)
+    const width = 600;
+    const height = 900;
+    const S = 600 / 320; // 1.875
+    const effFontScale = Math.min(1.38, 0.86 * scaleFactor);
+    const padX = isDenseFont ? Math.round(8 * S) : Math.round(10 * S);
+    const contentW = width - padX * 2 - 8;
+    const innerLeft = 4 + padX;
+    const measureCanvas = document.createElement('canvas');
+    const mCtx = measureCanvas.getContext('2d')!;
+
+    const baseLogoTargetH = Math.max(20, Math.round((isDenseFont ? 26 : 30) * logoScale * S));
+    const maxLogoW = Math.max(40, Math.round(84 * logoScale * S));
+    const logoBox = measureBrandLogoBox(receipt, logoImg, baseLogoTargetH, maxLogoW);
+    const hasLogo = logoBox.width > 0;
+
+    const courierText = getTextOnlyCourierLabel(receipt.courierName || 'Pathao Courier');
+
+    const compute2x3Metrics = (scaleMul: number) => {
+      const rootPx = 14 * effFontScale * S * scaleMul;
+      const em = (m: number) => Math.max(8, Math.round(rootPx * m));
+
+      const bizTitleSize = em(0.95);
+      const bizPhoneSize = em(0.72);
+      const showBizTitle = Boolean(trimmedBizName || !hasLogo);
+      const textStackH =
+        (showBizTitle ? Math.round(bizTitleSize * 1.18) : 0) +
+        (trimmedBizPhone ? Math.round(bizPhoneSize * 1.2) : 0);
+
+      const badgeFontSize = em(0.74);
+      mCtx.font = `700 ${badgeFontSize}px ${monoStack}`;
+      const badgeW = Math.max(108, Math.round(mCtx.measureText(courierText).width + 32));
+      const badgeH = Math.max(28, Math.round(badgeFontSize * 1.35 + 10));
+      const qtySize = em(0.68);
+      const rightStackH = badgeH + 5 + qtySize;
+
+      const headerPadY = isDenseFont ? Math.round(6 * S) : Math.round(8 * S);
+      const headerContentH =
+        logoPos === 'center'
+          ? (hasLogo ? logoBox.height + (textStackH > 0 ? 8 : 0) : 0) +
+            textStackH +
+            10 +
+            rightStackH
+          : Math.max(hasLogo ? logoBox.height : 0, textStackH, rightStackH);
+      const headerH = headerPadY * 2 + headerContentH;
+
+      const codLabelSize = em(0.68);
+      const codAmountSize = em(1.9);
+      const codSubSize = em(0.68);
+      const codPadY = isDenseFont ? Math.round(5 * S) : Math.round(7 * S);
+      const codBoxH =
+        codPadY * 2 + codLabelSize + 6 + codAmountSize + 6 + Math.round(codSubSize * 1.2);
+
+      const shipPadY = isDenseFont ? Math.round(5 * S) : Math.round(7 * S);
+      const addrSize = em(0.76);
+      const addrLineH = Math.round(addrSize * 1.25);
+      mCtx.font = `400 ${addrSize}px ${fontStack}`;
+      const addrLines = wrapText(
+        mCtx,
+        receipt.customerAddress || receipt.customerDistrict || '',
+        contentW - Math.round(16 * S)
+      ).slice(0, 2);
+
+      const shipHeaderSize = em(0.65);
+      const shipDateSize = em(0.68);
+      const nameSize = em(1.0);
+      const phoneSize = em(0.92);
+      const locSize = em(0.76);
+      const shipBoxH =
+        shipPadY * 2 +
+        Math.max(shipHeaderSize, shipDateSize) +
+        6 +
+        Math.round(nameSize * 1.2) +
+        4 +
+        Math.round(phoneSize * 1.2) +
+        (zoneLine ? 4 + Math.round(locSize * 1.22) : 0) +
+        (addrLines.length > 0 ? 4 + addrLines.length * addrLineH : 0);
+
+      const itemPrefixSize = em(0.72);
+      const itemBodySize = em(0.76);
+      const itemLineH = Math.round(itemBodySize * 1.25);
+      mCtx.font = `700 ${itemPrefixSize}px ${monoStack}`;
+      const prefixW = mCtx.measureText('ITEMS: ').width;
+      mCtx.font = `400 ${itemBodySize}px ${fontStack}`;
+      const itemWords = (itemSummary || 'Item×1').split(/\s+/).filter(Boolean);
+      let firstLine = '';
+      let wIdx = 0;
+      while (wIdx < itemWords.length) {
+        const test = firstLine ? `${firstLine} ${itemWords[wIdx]}` : itemWords[wIdx];
+        if (mCtx.measureText(test).width > Math.max(40, contentW - 8 - prefixW) && firstLine) break;
+        firstLine = test;
+        wIdx++;
+      }
+      const hasSecondItemLine = wIdx < itemWords.length;
+      const itemsBlockH = (hasSecondItemLine ? 2 : 1) * itemLineH + 4;
+
+      const barH = Math.round((isDenseFont ? 40 : 48) * S) + 8;
+      const cnSize = em(1.22);
+      const orderSubSize = em(0.7);
+      const showOrderSub = Boolean(orderIdLabel && orderIdLabel !== consignmentLabel);
+      const barcodeBlockH =
+        10 +
+        barH +
+        8 +
+        Math.round(cnSize * 1.18) +
+        (showOrderSub ? 4 + orderSubSize : 0) +
+        6;
+
+      const topStripeH = Math.round(6 * S);
+      const fixedUsedH =
+        4 +
+        topStripeH +
+        headerH +
+        2 +
+        padX +
+        codBoxH +
+        shipBoxH +
+        itemsBlockH +
+        barcodeBlockH +
+        padX +
+        4;
+
+      return {
+        em,
+        topStripeH,
+        headerPadY,
+        headerH,
+        bizTitleSize,
+        bizPhoneSize,
+        showBizTitle,
+        textStackH,
+        badgeFontSize,
+        badgeW,
+        badgeH,
+        qtySize,
+        codLabelSize,
+        codAmountSize,
+        codSubSize,
+        codPadY,
+        codBoxH,
+        shipBoxH,
+        shipPadY,
+        shipHeaderSize,
+        shipDateSize,
+        nameSize,
+        phoneSize,
+        locSize,
+        addrSize,
+        addrLineH,
+        addrLines,
+        itemPrefixSize,
+        itemBodySize,
+        itemLineH,
+        itemsBlockH,
+        barH,
+        cnSize,
+        orderSubSize,
+        showOrderSub,
+        barcodeBlockH,
+        fixedUsedH,
+      };
+    };
+
+    let m = compute2x3Metrics(1);
+    const minGapsTotal = 24;
+    if (m.fixedUsedH + minGapsTotal > height) {
+      const shrink = Math.max(0.72, (height - minGapsTotal - 160) / Math.max(200, m.fixedUsedH - 160));
+      m = compute2x3Metrics(shrink);
+    }
+
+    const slack = Math.max(12, height - m.fixedUsedH);
+    const bodyGap = slack / 3;
+
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
@@ -169,238 +496,795 @@ async function renderStickerToCanvas(
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, height);
 
-    // Outer thick shipping frame
-    ctx.strokeStyle = border;
-    ctx.lineWidth = 4;
-    ctx.strokeRect(10, 10, width - 20, height - 20);
+    // Outer 4px border with 15px rounded corners
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(2, 2, width - 4, height - 4, 14);
+    ctx.clip();
 
-    // Header band
-    ctx.fillStyle = headerBg;
-    ctx.fillRect(12, 12, width - 24, 96);
+    // Top accent bar
     ctx.fillStyle = accent;
-    ctx.fillRect(12, 12, width - 24, 8);
+    ctx.fillRect(0, 0, width, m.topStripeH + 2);
 
-    // Business Logo + Name
-    let headerX = pad;
-    if (receipt.logoType === 'uploaded' && logoImg) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.roundRect(pad, 30, 56, 56, 8);
-      ctx.clip();
-      ctx.drawImage(logoImg, pad, 30, 56, 56);
-      ctx.restore();
-      headerX += 68;
-    } else if (receipt.logoType === 'monogram') {
-      ctx.fillStyle = accent;
-      ctx.beginPath();
-      ctx.roundRect(pad, 30, 52, 52, 8);
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.font = `700 ${sz(19)}px ${fontStack}`;
+    // Header background
+    const headerTop = m.topStripeH + 2;
+    ctx.fillStyle = headerBg;
+    ctx.fillRect(0, headerTop, width, m.headerH);
+
+    if (logoPos === 'center') {
+      let cy = headerTop + m.headerPadY;
+      if (hasLogo) {
+        drawBrandLogoBox(
+          ctx,
+          width / 2 - logoBox.width / 2,
+          cy,
+          logoBox.height,
+          logoBox.width,
+          receipt,
+          logoImg,
+          accent,
+          fontStack,
+          true
+        );
+        cy += logoBox.height + (m.textStackH > 0 ? 8 : 0);
+      }
       ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
+      if (m.showBizTitle) {
+        ctx.fillStyle = headerInk;
+        ctx.font = `700 ${m.bizTitleSize}px ${fontStack}`;
+        ctx.fillText((trimmedBizName || 'Your Store').slice(0, 26), width / 2, cy + m.bizTitleSize * 0.85);
+        cy += Math.round(m.bizTitleSize * 1.18);
+      }
+      if (trimmedBizPhone) {
+        ctx.fillStyle = headerMuted;
+        ctx.font = `500 ${m.bizPhoneSize}px ${monoStack}`;
+        ctx.fillText(trimmedBizPhone, width / 2, cy + m.bizPhoneSize * 0.85);
+        cy += Math.round(m.bizPhoneSize * 1.2);
+      }
+      cy += 6;
+      drawTextCourierBadge(
+        ctx,
+        width / 2 - m.badgeW / 2,
+        cy,
+        m.badgeW,
+        m.badgeH,
+        receipt.courierName || 'Pathao Courier',
+        accent,
+        monoStack,
+        m.badgeFontSize
+      );
+      ctx.fillStyle = headerMuted;
+      ctx.font = `600 ${m.qtySize}px ${monoStack}`;
+      ctx.fillText(`${totalQty} pcs · ${weightVal} kg`, width / 2, cy + m.badgeH + 5 + m.qtySize * 0.8);
+      ctx.textAlign = 'left';
+    } else {
+      // Right courier box + qty/weight stacked neatly
+      const badgeX = width - innerLeft - m.badgeW;
+      const rightMidY = headerTop + m.headerPadY;
+      drawTextCourierBadge(
+        ctx,
+        badgeX,
+        rightMidY,
+        m.badgeW,
+        m.badgeH,
+        receipt.courierName || 'Pathao Courier',
+        accent,
+        monoStack,
+        m.badgeFontSize
+      );
+      ctx.fillStyle = headerMuted;
+      ctx.font = `600 ${m.qtySize}px ${monoStack}`;
+      ctx.textAlign = 'right';
       ctx.fillText(
-        (receipt.logoText || receipt.businessName.slice(0, 2) || 'ET').toUpperCase(),
-        pad + 26,
-        56
+        `${totalQty} pcs · ${weightVal} kg`,
+        width - innerLeft,
+        rightMidY + m.badgeH + 5 + m.qtySize * 0.85
       );
       ctx.textAlign = 'left';
-      ctx.textBaseline = 'alphabetic';
-      headerX += 64;
+
+      const storeAreaMaxW = contentW - m.badgeW - 16;
+      const contentMidY = headerTop + m.headerH / 2;
+      if (logoPos === 'right') {
+        let rx = innerLeft + storeAreaMaxW;
+        if (hasLogo) {
+          drawBrandLogoBox(
+            ctx,
+            rx - logoBox.width,
+            Math.round(contentMidY - logoBox.height / 2),
+            logoBox.height,
+            logoBox.width,
+            receipt,
+            logoImg,
+            accent,
+            fontStack,
+            true
+          );
+          rx -= logoBox.width + 12;
+        }
+        if (m.textStackH > 0) {
+          let ty = Math.round(contentMidY - m.textStackH / 2);
+          ctx.textAlign = 'right';
+          if (m.showBizTitle) {
+            ctx.fillStyle = headerInk;
+            ctx.font = `700 ${m.bizTitleSize}px ${fontStack}`;
+            ctx.fillText((trimmedBizName || 'Your Store').slice(0, 20), rx, ty + m.bizTitleSize * 0.88);
+            ty += Math.round(m.bizTitleSize * 1.18);
+          }
+          if (trimmedBizPhone) {
+            ctx.fillStyle = headerMuted;
+            ctx.font = `500 ${m.bizPhoneSize}px ${monoStack}`;
+            ctx.fillText(trimmedBizPhone, rx, ty + m.bizPhoneSize * 0.85);
+          }
+          ctx.textAlign = 'left';
+        }
+      } else {
+        let hx = innerLeft;
+        if (hasLogo) {
+          drawBrandLogoBox(
+            ctx,
+            hx,
+            Math.round(contentMidY - logoBox.height / 2),
+            logoBox.height,
+            logoBox.width,
+            receipt,
+            logoImg,
+            accent,
+            fontStack,
+            true
+          );
+          hx += logoBox.width + 12;
+        }
+        if (m.textStackH > 0) {
+          let ty = Math.round(contentMidY - m.textStackH / 2);
+          if (m.showBizTitle) {
+            ctx.fillStyle = headerInk;
+            ctx.font = `700 ${m.bizTitleSize}px ${fontStack}`;
+            const maxChars = Math.max(8, Math.floor((storeAreaMaxW - (hasLogo ? logoBox.width + 12 : 0)) / Math.max(7, m.bizTitleSize * 0.56)));
+            ctx.fillText((trimmedBizName || 'Your Store').slice(0, maxChars), hx, ty + m.bizTitleSize * 0.88);
+            ty += Math.round(m.bizTitleSize * 1.18);
+          }
+          if (trimmedBizPhone) {
+            ctx.fillStyle = headerMuted;
+            ctx.font = `500 ${m.bizPhoneSize}px ${monoStack}`;
+            ctx.fillText(trimmedBizPhone, hx, ty + m.bizPhoneSize * 0.85);
+          }
+        }
+      }
     }
 
-    ctx.fillStyle = headerInk;
-    ctx.font = `700 ${sz(22)}px ${fontStack}`;
-    ctx.fillText((receipt.businessName || 'EkTally').slice(0, 28), headerX, 55);
-    ctx.fillStyle = headerMuted;
-    ctx.font = `500 ${sz(13)}px ${monoStack}`;
-    ctx.fillText(
-      [receipt.businessPhone, `${totalQty} pcs · ${weightVal} kg`].filter(Boolean).join(' · '),
-      headerX,
-      80
-    );
-
-    // Courier pill on top right
-    const courierLabel = (receipt.courierName || 'PATHAO COURIER').toUpperCase();
-    ctx.fillStyle = accent;
-    ctx.beginPath();
-    ctx.roundRect(width - pad - 240, 32, 240, 48, 8);
-    ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `700 ${sz(14)}px ${monoStack}`;
-    ctx.textAlign = 'center';
-    ctx.fillText(courierLabel.slice(0, 22), width - pad - 120, 62);
-    ctx.textAlign = 'left';
-
-    // Divider below header
+    let y = headerTop + m.headerH;
     ctx.strokeStyle = border;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.moveTo(12, 108);
-    ctx.lineTo(width - 12, 108);
+    ctx.moveTo(0, y);
+    ctx.lineTo(width, y);
     ctx.stroke();
-
-    // Left Column: Recipient Info (520px)
-    const leftX = pad;
-    const leftW = 505;
-    ctx.fillStyle = accent;
-    ctx.font = `700 ${sz(12)}px ${monoStack}`;
-    ctx.fillText('SHIP TO / RECIPIENT', leftX, 140);
-
-    ctx.fillStyle = ink;
-    ctx.font = `700 ${sz(25)}px ${fontStack}`;
-    ctx.fillText((receipt.customerName || 'Customer Name').slice(0, 28), leftX, 174);
-
-    ctx.fillStyle = ink;
-    ctx.font = `700 ${sz(19)}px ${monoStack}`;
-    ctx.fillText(receipt.customerPhone || 'No Phone Provided', leftX, 204);
-
-    if (zoneLine) {
-      ctx.fillStyle = accent;
-      ctx.font = `700 ${sz(14)}px ${fontStack}`;
-      ctx.fillText(zoneLine.slice(0, 48), leftX, 232);
-    }
-
-    ctx.fillStyle = muted;
-    ctx.font = `500 ${sz(14)}px ${fontStack}`;
-    const addrLines = wrapText(
-      ctx,
-      receipt.customerAddress || receipt.customerDistrict || 'Dhaka, Bangladesh',
-      leftW
-    ).slice(0, 4);
-    addrLines.forEach((line, idx) => {
-      ctx.fillText(line, leftX, 260 + idx * 22);
-    });
-
-    // Items line near bottom left
-    ctx.strokeStyle = subtleBorder;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(leftX, 378);
-    ctx.lineTo(leftX + leftW, 378);
-    ctx.stroke();
-
-    ctx.fillStyle = muted;
-    ctx.font = `700 ${sz(11)}px ${monoStack}`;
-    ctx.fillText('ORDER ITEMS & NOTE', leftX, 402);
-
-    ctx.fillStyle = ink;
-    ctx.font = `500 ${sz(14)}px ${fontStack}`;
-    const itemLines = wrapText(ctx, itemSummary || 'Packed Goods', leftW).slice(0, 2);
-    itemLines.forEach((line, idx) => {
-      ctx.fillText(line, leftX, 426 + idx * 20);
-    });
-
-    // Vertical Separator
-    const splitX = 562;
-    ctx.strokeStyle = border;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(splitX, 108);
-    ctx.lineTo(splitX, 476);
-    ctx.stroke();
-
-    // Right Column: COD Box + Consignment/Order IDs
-    const rightX = splitX + 20;
-    const rightW = width - rightX - pad;
 
     // COD Box
+    y += 2 + padX;
+    const displayAmount = codAmount > 0 ? codAmount : receipt.grandTotal;
     ctx.fillStyle = surface;
     ctx.beginPath();
-    ctx.roundRect(rightX, 128, rightW, 134, 10);
+    ctx.roundRect(innerLeft, y, contentW, m.codBoxH, 14);
     ctx.fill();
     ctx.strokeStyle = accent;
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = 3.5;
     ctx.stroke();
 
     ctx.fillStyle = accent;
-    ctx.font = `700 ${sz(12)}px ${monoStack}`;
+    ctx.font = `700 ${m.codLabelSize}px ${monoStack}`;
     ctx.textAlign = 'center';
     ctx.fillText(
-      codAmount > 0 ? 'COD / COLLECT AMOUNT' : 'PREPAID / COD ৳0',
-      rightX + rightW / 2,
-      154
+      codAmount > 0 ? 'COD / TOTAL COLLECT' : 'PREPAID (COD ৳0)',
+      width / 2,
+      y + m.codPadY + m.codLabelSize * 0.85
     );
 
     ctx.fillStyle = ink;
-    ctx.font = `700 ${sz(32)}px ${monoStack}`;
+    ctx.font = `800 ${m.codAmountSize}px ${monoStack}`;
     ctx.fillText(
-      formatMoney(codAmount, receipt.currency),
-      rightX + rightW / 2,
-      200
+      formatMoney(displayAmount, receipt.currency),
+      width / 2,
+      y + m.codPadY + m.codLabelSize + 6 + m.codAmountSize * 0.82
     );
 
     ctx.fillStyle = muted;
-    ctx.font = `500 ${sz(12)}px ${monoStack}`;
+    ctx.font = `500 ${m.codSubSize}px ${monoStack}`;
     ctx.fillText(
-      `Total: ${formatMoney(receipt.grandTotal, receipt.currency)}`,
-      rightX + rightW / 2,
-      236
+      `Total: ${formatMoney(receipt.grandTotal, receipt.currency)}${
+        receipt.deliveryCharge > 0
+          ? ` (Del: ${formatMoney(receipt.deliveryCharge, receipt.currency)})`
+          : ''
+      }`,
+      width / 2,
+      y + m.codBoxH - m.codPadY
     );
     ctx.textAlign = 'left';
 
-    // Pathao Order & Consignment IDs
-    ctx.fillStyle = muted;
-    ctx.font = `700 ${sz(11)}px ${monoStack}`;
-    ctx.fillText('CONSIGNMENT ID', rightX, 294);
-    ctx.fillStyle = ink;
-    ctx.font = `700 ${sz(16)}px ${monoStack}`;
-    ctx.fillText(consignmentLabel.slice(0, 22), rightX, 318);
+    y += m.codBoxH + bodyGap;
 
-    ctx.fillStyle = muted;
-    ctx.font = `700 ${sz(11)}px ${monoStack}`;
-    ctx.fillText('ORDER / INVOICE ID', rightX, 354);
-    ctx.fillStyle = ink;
-    ctx.font = `700 ${sz(15)}px ${monoStack}`;
-    ctx.fillText(orderIdLabel.slice(0, 22), rightX, 378);
-
-    ctx.fillStyle = muted;
-    ctx.font = `500 ${sz(12)}px ${monoStack}`;
-    ctx.fillText(`${receipt.issueDate} · ${receipt.paymentMethod}`, rightX, 412);
-
-    // Barcode Footer Strip
-    ctx.strokeStyle = border;
-    ctx.lineWidth = 2;
+    // Ship To Card
+    ctx.fillStyle = surface;
     ctx.beginPath();
-    ctx.moveTo(12, 476);
-    ctx.lineTo(width - 12, 476);
+    ctx.roundRect(innerLeft, y, contentW, m.shipBoxH, 10);
+    ctx.fill();
+    ctx.strokeStyle = subtleBorder;
+    ctx.lineWidth = 1.8;
     ctx.stroke();
 
-    drawCanvasBarcode(ctx, pad, 492, width - pad * 2, 54, consignmentLabel, ink);
-    ctx.fillStyle = ink;
-    ctx.font = `700 ${sz(13)}px ${monoStack}`;
-    ctx.textAlign = 'center';
-    ctx.fillText(`${consignmentLabel}  ·  ${orderIdLabel}`, width / 2, 570);
+    const shipInnerX = innerLeft + Math.round(8 * S);
+    let ry = y + m.shipPadY + m.shipHeaderSize * 0.85;
+    ctx.fillStyle = accent;
+    ctx.font = `700 ${m.shipHeaderSize}px ${monoStack}`;
+    ctx.fillText('SHIP TO', shipInnerX, ry);
+
+    ctx.fillStyle = muted;
+    ctx.font = `400 ${m.shipDateSize}px ${monoStack}`;
+    ctx.textAlign = 'right';
+    ctx.fillText(receipt.issueDate, innerLeft + contentW - Math.round(8 * S), ry);
     ctx.textAlign = 'left';
+
+    ry += Math.max(m.shipHeaderSize, m.shipDateSize) * 0.15 + 6 + m.nameSize * 0.88;
+    ctx.fillStyle = ink;
+    ctx.font = `700 ${m.nameSize}px ${fontStack}`;
+    ctx.fillText((receipt.customerName || 'Customer Name').slice(0, 28), shipInnerX, ry);
+    ry += Math.round(m.nameSize * 0.32) + 4 + m.phoneSize * 0.85;
+
+    ctx.fillStyle = ink;
+    ctx.font = `700 ${m.phoneSize}px ${monoStack}`;
+    ctx.fillText(receipt.customerPhone || 'No Phone', shipInnerX, ry);
+
+    if (zoneLine) {
+      ry += Math.round(m.phoneSize * 0.35) + 4 + m.locSize * 0.85;
+      ctx.fillStyle = accent;
+      ctx.font = `600 ${m.locSize}px ${fontStack}`;
+      ctx.fillText(zoneLine.slice(0, 44), shipInnerX, ry);
+    }
+
+    if (m.addrLines.length > 0) {
+      ry += (zoneLine ? Math.round(m.locSize * 0.37) : Math.round(m.phoneSize * 0.35)) + 4 + m.addrSize * 0.85;
+      ctx.fillStyle = muted;
+      ctx.font = `400 ${m.addrSize}px ${fontStack}`;
+      m.addrLines.forEach((line, idx) => {
+        ctx.fillText(line, shipInnerX, ry + idx * m.addrLineH);
+      });
+    }
+
+    y += m.shipBoxH + bodyGap;
+
+    // Inline Items Row matching Preview ("ITEMS: ...")
+    drawInlinePrefixLines(
+      ctx,
+      'ITEMS: ',
+      itemSummary || 'Item×1',
+      innerLeft + 4,
+      y + m.itemLineH * 0.82,
+      contentW - 8,
+      m.itemLineH,
+      `700 ${m.itemPrefixSize}px ${monoStack}`,
+      accent,
+      `400 ${m.itemBodySize}px ${fontStack}`,
+      ink,
+      2
+    );
+
+    // Barcode Footer pinned to bottom with balanced justify-between gap above
+    const barcodeSectionTop = height - m.barcodeBlockH - padX - 2;
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(innerLeft, barcodeSectionTop);
+    ctx.lineTo(width - innerLeft, barcodeSectionTop);
+    ctx.stroke();
+
+    drawCanvasBarcode(ctx, innerLeft, barcodeSectionTop + 10, contentW, m.barH, consignmentLabel);
+
+    ctx.fillStyle = ink;
+    ctx.font = `800 ${m.cnSize}px ${monoStack}`;
+    ctx.textAlign = 'center';
+    ctx.fillText(
+      consignmentLabel.slice(0, 22),
+      width / 2,
+      barcodeSectionTop + 10 + m.barH + 8 + m.cnSize * 0.82
+    );
+
+    if (m.showOrderSub) {
+      ctx.fillStyle = muted;
+      ctx.font = `500 ${m.orderSubSize}px ${monoStack}`;
+      ctx.fillText(
+        `Order: ${orderIdLabel.slice(0, 28)}`,
+        width / 2,
+        barcodeSectionTop + 10 + m.barH + 8 + Math.round(m.cnSize * 1.18) + 4 + m.orderSubSize * 0.8
+      );
+    }
+    ctx.textAlign = 'left';
+    ctx.restore();
+
+    // Draw outer crisp border on top
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.roundRect(2, 2, width - 4, height - 4, 14);
+    ctx.stroke();
 
     return canvas;
   }
 
-  // Portrait 4" x 6" / Any-Size Box Shipping Sticker
+  if (is3x2) {
+    // Fixed 3" x 2" landscape shipping sticker (always 900 x 600 px = exact 1.875x of 480x320 preview)
+    const width = 900;
+    const height = 600;
+    const S = 900 / 480; // 1.875
+    const effFontScale = Math.min(1.42, 0.92 * scaleFactor);
+    const padX = isDenseFont ? Math.round(10 * S) : Math.round(12 * S);
+    const innerLeft = 4 + padX;
+    const contentW = width - innerLeft * 2;
+    const measureCanvas = document.createElement('canvas');
+    const mCtx = measureCanvas.getContext('2d')!;
+
+    const baseLogoTargetH = Math.max(20, Math.round((isDenseFont ? 28 : 34) * logoScale * S));
+    const maxLogoW = Math.max(40, Math.round(110 * logoScale * S));
+    const logoBox = measureBrandLogoBox(receipt, logoImg, baseLogoTargetH, maxLogoW);
+    const hasLogo = logoBox.width > 0;
+    const courierText = getTextOnlyCourierLabel(receipt.courierName || 'Pathao Courier');
+
+    const compute3x2Metrics = (scaleMul: number) => {
+      const rootPx = 14 * effFontScale * S * scaleMul;
+      const em = (m: number) => Math.max(8, Math.round(rootPx * m));
+
+      const bizTitleSize = em(1.0);
+      const bizMetaSize = em(0.74);
+      const showBizTitle = Boolean(trimmedBizName || !hasLogo);
+      const textStackH =
+        (showBizTitle ? Math.round(bizTitleSize * 1.18) : 0) +
+        Math.round(bizMetaSize * 1.2);
+
+      const badgeFontSize = em(0.78);
+      mCtx.font = `700 ${badgeFontSize}px ${monoStack}`;
+      const badgeW = Math.max(120, Math.round(mCtx.measureText(courierText).width + 38));
+      const badgeH = Math.max(32, Math.round(badgeFontSize * 1.2 + 14));
+      const headerPadY = isDenseFont ? Math.round(6 * S) : Math.round(8 * S);
+      const headerH =
+        headerPadY * 2 +
+        (logoPos === 'center'
+          ? (hasLogo ? logoBox.height + 6 : 0) + textStackH + 8 + badgeH
+          : Math.max(hasLogo ? logoBox.height : 0, textStackH, badgeH));
+
+      const leftW = Math.round(contentW * 0.56);
+      const addrSize = em(0.8);
+      const addrLineH = Math.round(addrSize * 1.25);
+      mCtx.font = `400 ${addrSize}px ${fontStack}`;
+      const addrLines = wrapText(
+        mCtx,
+        receipt.customerAddress || receipt.customerDistrict || '',
+        leftW - Math.round(16 * S)
+      ).slice(0, 2);
+
+      const shipPadY = isDenseFont ? Math.round(8 * S) : Math.round(10 * S);
+      const shipBoxH =
+        shipPadY * 2 +
+        em(0.7) +
+        6 +
+        Math.round(em(1.06) * 1.2) +
+        4 +
+        Math.round(em(0.95) * 1.2) +
+        (zoneLine ? 4 + Math.round(em(0.8) * 1.2) : 0) +
+        (addrLines.length > 0 ? 4 + addrLines.length * addrLineH : 0);
+
+      const itemLineH = Math.round(em(0.8) * 1.25);
+      const itemsBlockH = 12 + itemLineH * 2;
+      const leftBodyH = shipBoxH + 14 + itemsBlockH;
+
+      const codBoxH = Math.round(14 + em(0.7) + 6 + em(1.75) + 6 + em(0.7) + 14);
+      const metaBlockH = (em(0.74) + em(0.76) + 8) * 2 + em(0.74) + 12;
+      const rightBodyH = codBoxH + 14 + metaBlockH;
+
+      const barH = Math.round((isDenseFont ? 36 : 44) * S) + 8;
+      const cnSize = em(1.1);
+      const orderSubSize = em(0.7);
+      const showOrderSub = Boolean(orderIdLabel && orderIdLabel !== consignmentLabel);
+      const barcodeAreaH = 12 + barH + 8 + Math.round(cnSize * 1.18) + (showOrderSub ? 4 + orderSubSize : 0) + 4;
+
+      const fixedUsedH = 4 + Math.round(6 * S) + headerH + 2 + padX * 2 + Math.max(leftBodyH, rightBodyH) + 14 + barcodeAreaH + 4;
+
+      return {
+        em,
+        headerPadY,
+        headerH,
+        bizTitleSize,
+        bizMetaSize,
+        showBizTitle,
+        textStackH,
+        badgeFontSize,
+        badgeW,
+        badgeH,
+        leftW,
+        addrSize,
+        addrLineH,
+        addrLines,
+        shipPadY,
+        shipBoxH,
+        itemLineH,
+        codBoxH,
+        barH,
+        cnSize,
+        orderSubSize,
+        showOrderSub,
+        barcodeAreaH,
+        fixedUsedH,
+      };
+    };
+
+    let m = compute3x2Metrics(1);
+    if (m.fixedUsedH > height) {
+      const shrink = Math.max(0.68, (height - 140) / Math.max(180, m.fixedUsedH - 140));
+      m = compute3x2Metrics(shrink);
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d')!;
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(2, 2, width - 4, height - 4, 14);
+    ctx.clip();
+
+    const topStripeH = Math.round(6 * S);
+    ctx.fillStyle = accent;
+    ctx.fillRect(0, 0, width, topStripeH + 2);
+
+    const headerTop = topStripeH + 2;
+    ctx.fillStyle = headerBg;
+    ctx.fillRect(0, headerTop, width, m.headerH);
+
+    const metaStr = [trimmedBizPhone, `${totalQty} pcs · ${weightVal} kg`].filter(Boolean).join(' · ');
+    const badgeY = headerTop + Math.round((m.headerH - m.badgeH) / 2);
+
+    if (logoPos === 'center') {
+      let cy = headerTop + m.headerPadY;
+      if (hasLogo) {
+        drawBrandLogoBox(ctx, width / 2 - logoBox.width / 2, cy, logoBox.height, logoBox.width, receipt, logoImg, accent, fontStack, true);
+        cy += logoBox.height + 6;
+      }
+      ctx.textAlign = 'center';
+      if (m.showBizTitle) {
+        ctx.fillStyle = headerInk;
+        ctx.font = `700 ${m.bizTitleSize}px ${fontStack}`;
+        ctx.fillText((trimmedBizName || 'Your Store').slice(0, 26), width / 2, cy + m.bizTitleSize * 0.85);
+        cy += Math.round(m.bizTitleSize * 1.18);
+      }
+      ctx.fillStyle = headerMuted;
+      ctx.font = `400 ${m.bizMetaSize}px ${monoStack}`;
+      ctx.fillText(metaStr, width / 2, cy + m.bizMetaSize * 0.85);
+      cy += Math.round(m.bizMetaSize * 1.2) + 8;
+      ctx.textAlign = 'left';
+      drawTextCourierBadge(ctx, width / 2 - m.badgeW / 2, cy, m.badgeW, m.badgeH, receipt.courierName || 'Pathao Courier', accent, monoStack, m.badgeFontSize);
+    } else {
+      const contentMidY = headerTop + m.headerH / 2;
+      drawTextCourierBadge(ctx, width - innerLeft - m.badgeW, badgeY, m.badgeW, m.badgeH, receipt.courierName || 'Pathao Courier', accent, monoStack, m.badgeFontSize);
+
+      if (logoPos === 'right') {
+        let rx = width - innerLeft - m.badgeW - 20;
+        if (hasLogo) {
+          drawBrandLogoBox(ctx, rx - logoBox.width, Math.round(contentMidY - logoBox.height / 2), logoBox.height, logoBox.width, receipt, logoImg, accent, fontStack, true);
+          rx -= logoBox.width + 14;
+        }
+        let ty = Math.round(contentMidY - m.textStackH / 2);
+        ctx.textAlign = 'right';
+        if (m.showBizTitle) {
+          ctx.fillStyle = headerInk;
+          ctx.font = `700 ${m.bizTitleSize}px ${fontStack}`;
+          ctx.fillText((trimmedBizName || 'Your Store').slice(0, 24), rx, ty + m.bizTitleSize * 0.88);
+          ty += Math.round(m.bizTitleSize * 1.18);
+        }
+        ctx.fillStyle = headerMuted;
+        ctx.font = `400 ${m.bizMetaSize}px ${monoStack}`;
+        ctx.fillText(metaStr, rx, ty + m.bizMetaSize * 0.85);
+        ctx.textAlign = 'left';
+      } else {
+        let hx = innerLeft;
+        if (hasLogo) {
+          drawBrandLogoBox(ctx, hx, Math.round(contentMidY - logoBox.height / 2), logoBox.height, logoBox.width, receipt, logoImg, accent, fontStack, true);
+          hx += logoBox.width + 14;
+        }
+        let ty = Math.round(contentMidY - m.textStackH / 2);
+        if (m.showBizTitle) {
+          ctx.fillStyle = headerInk;
+          ctx.font = `700 ${m.bizTitleSize}px ${fontStack}`;
+          ctx.fillText((trimmedBizName || 'Your Store').slice(0, 24), hx, ty + m.bizTitleSize * 0.88);
+          ty += Math.round(m.bizTitleSize * 1.18);
+        }
+        ctx.fillStyle = headerMuted;
+        ctx.font = `400 ${m.bizMetaSize}px ${monoStack}`;
+        ctx.fillText(metaStr, hx, ty + m.bizMetaSize * 0.85);
+      }
+    }
+
+    const bodyTop = headerTop + m.headerH;
+    const barcodeTop = height - m.barcodeAreaH - padX - 2;
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(0, bodyTop);
+    ctx.lineTo(width, bodyTop);
+    ctx.stroke();
+
+    // Left Column: Ship To Card + Bottom Items
+    const colTop = bodyTop + padX;
+    const colBottom = barcodeTop - 14;
+    ctx.fillStyle = surface;
+    ctx.beginPath();
+    ctx.roundRect(innerLeft, colTop, m.leftW, m.shipBoxH, 12);
+    ctx.fill();
+    ctx.strokeStyle = subtleBorder;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    const sInnerX = innerLeft + Math.round(10 * S);
+    let ry = colTop + m.shipPadY + m.em(0.7) * 0.85;
+    ctx.fillStyle = accent;
+    ctx.font = `700 ${m.em(0.7)}px ${monoStack}`;
+    ctx.fillText('SHIP TO / RECIPIENT', sInnerX, ry);
+
+    ry += 6 + m.em(1.06) * 0.88;
+    ctx.fillStyle = ink;
+    ctx.font = `700 ${m.em(1.06)}px ${fontStack}`;
+    ctx.fillText((receipt.customerName || 'Customer Name').slice(0, 26), sInnerX, ry);
+
+    ry += Math.round(m.em(1.06) * 0.3) + 4 + m.em(0.95) * 0.85;
+    ctx.fillStyle = ink;
+    ctx.font = `700 ${m.em(0.95)}px ${monoStack}`;
+    ctx.fillText(receipt.customerPhone || 'No Phone Provided', sInnerX, ry);
+
+    if (zoneLine) {
+      ry += Math.round(m.em(0.95) * 0.35) + 4 + m.em(0.8) * 0.85;
+      ctx.fillStyle = accent;
+      ctx.font = `600 ${m.em(0.8)}px ${fontStack}`;
+      ctx.fillText(zoneLine.slice(0, 40), sInnerX, ry);
+    }
+
+    if (m.addrLines.length > 0) {
+      ry += (zoneLine ? Math.round(m.em(0.8) * 0.35) : Math.round(m.em(0.95) * 0.35)) + 4 + m.addrSize * 0.85;
+      ctx.fillStyle = muted;
+      ctx.font = `400 ${m.addrSize}px ${fontStack}`;
+      m.addrLines.forEach((line, idx) => {
+        ctx.fillText(line, sInnerX, ry + idx * m.addrLineH);
+      });
+    }
+
+    const itemsTop = Math.max(colTop + m.shipBoxH + 14, colBottom - m.itemLineH * 2 - 12);
+    ctx.strokeStyle = subtleBorder;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(innerLeft, itemsTop);
+    ctx.lineTo(innerLeft + m.leftW, itemsTop);
+    ctx.stroke();
+
+    drawInlinePrefixLines(
+      ctx,
+      `ITEMS (${totalQty} PCS · ${weightVal} KG): `,
+      itemSummarySpaced || 'Item ×1',
+      innerLeft,
+      itemsTop + 10 + m.itemLineH * 0.8,
+      m.leftW,
+      m.itemLineH,
+      `700 ${m.em(0.72)}px ${monoStack}`,
+      accent,
+      `500 ${m.em(0.8)}px ${fontStack}`,
+      ink,
+      2
+    );
+
+    // Vertical divider
+    const splitX = innerLeft + m.leftW + 18;
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(splitX, bodyTop + padX);
+    ctx.lineTo(splitX, barcodeTop - 10);
+    ctx.stroke();
+
+    // Right Column: COD Card + Consignment/Order Metadata
+    const rightX = splitX + 18;
+    const rightW = width - innerLeft - rightX;
+    const codDisplay = codAmount > 0 ? codAmount : receipt.grandTotal;
+    ctx.fillStyle = surface;
+    ctx.beginPath();
+    ctx.roundRect(rightX, colTop, rightW, m.codBoxH, 12);
+    ctx.fill();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    ctx.fillStyle = accent;
+    ctx.font = `700 ${m.em(0.7)}px ${monoStack}`;
+    ctx.textAlign = 'center';
+    ctx.fillText(codAmount > 0 ? 'COD COLLECT' : 'PREPAID', rightX + rightW / 2, colTop + 14 + m.em(0.7) * 0.85);
+
+    ctx.fillStyle = ink;
+    ctx.font = `800 ${m.em(1.75)}px ${monoStack}`;
+    ctx.fillText(formatMoney(codDisplay, receipt.currency), rightX + rightW / 2, colTop + 14 + m.em(0.7) + 6 + m.em(1.75) * 0.82);
+
+    ctx.fillStyle = muted;
+    ctx.font = `500 ${m.em(0.7)}px ${monoStack}`;
+    ctx.fillText(`Total: ${formatMoney(receipt.grandTotal, receipt.currency)}`, rightX + rightW / 2, colTop + m.codBoxH - 12);
+    ctx.textAlign = 'left';
+
+    let metaY = colTop + m.codBoxH + 18;
+    ctx.fillStyle = muted;
+    ctx.font = `500 ${m.em(0.74)}px ${monoStack}`;
+    ctx.fillText('CONSIGNMENT', rightX, metaY + m.em(0.74) * 0.85);
+    metaY += Math.round(m.em(0.74) * 1.2) + 2;
+    ctx.fillStyle = ink;
+    ctx.font = `800 ${m.em(0.76)}px ${monoStack}`;
+    ctx.fillText(consignmentLabel.slice(0, 22), rightX, metaY + m.em(0.76) * 0.85);
+
+    metaY += Math.round(m.em(0.76) * 1.2) + 10;
+    ctx.fillStyle = muted;
+    ctx.font = `500 ${m.em(0.74)}px ${monoStack}`;
+    ctx.fillText('PATHAO ORDER ID', rightX, metaY + m.em(0.74) * 0.85);
+    metaY += Math.round(m.em(0.74) * 1.2) + 2;
+    ctx.fillStyle = ink;
+    ctx.font = `700 ${m.em(0.74)}px ${monoStack}`;
+    ctx.fillText(orderIdLabel.slice(0, 22), rightX, metaY + m.em(0.74) * 0.85);
+
+    metaY += Math.round(m.em(0.74) * 1.2) + 10;
+    ctx.fillStyle = muted;
+    ctx.font = `500 ${m.em(0.74)}px ${monoStack}`;
+    ctx.fillText(receipt.issueDate, rightX, metaY + m.em(0.74) * 0.85);
+
+    // Bottom Full-Width Barcode
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(innerLeft, barcodeTop);
+    ctx.lineTo(width - innerLeft, barcodeTop);
+    ctx.stroke();
+
+    drawCanvasBarcode(ctx, innerLeft, barcodeTop + 10, contentW, m.barH, consignmentLabel);
+    ctx.fillStyle = ink;
+    ctx.font = `800 ${m.cnSize}px ${monoStack}`;
+    ctx.textAlign = 'center';
+    ctx.fillText(consignmentLabel.slice(0, 26), width / 2, barcodeTop + 10 + m.barH + 8 + m.cnSize * 0.82);
+
+    if (m.showOrderSub) {
+      ctx.fillStyle = muted;
+      ctx.font = `500 ${m.orderSubSize}px ${monoStack}`;
+      ctx.fillText(
+        `Order: ${orderIdLabel.slice(0, 28)}`,
+        width / 2,
+        barcodeTop + 10 + m.barH + 8 + Math.round(m.cnSize * 1.18) + 4 + m.orderSubSize * 0.8
+      );
+    }
+    ctx.textAlign = 'left';
+    ctx.restore();
+
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.roundRect(2, 2, width - 4, height - 4, 14);
+    ctx.stroke();
+
+    return canvas;
+  }
+
+  // Fixed Portrait 4" x 6" (800 x 1200) / 58mm (560 x 820) Shipping Sticker matching ReceiptPreview
   const width = isMini58 ? 560 : 800;
-  const pad = isMini58 ? 26 : 36;
-  const contentWidth = width - pad * 2;
+  const totalHeight = isMini58 ? 820 : 1200;
+  const S = (width / 430);
+  const effFontScale = Math.min(1.42, 0.92 * scaleFactor);
+  const padX = isDenseFont ? Math.round(10 * S) : Math.round(12 * S);
+  const innerLeft = 4 + padX;
+  const contentWidth = width - innerLeft * 2;
 
   const measureCanvas = document.createElement('canvas');
   const mCtx = measureCanvas.getContext('2d')!;
-  mCtx.font = `500 ${sz(isMini58 ? 14 : 17)}px ${fontStack}`;
-  const addressLines = wrapText(
-    mCtx,
-    [receipt.customerAddress, zoneLine].filter(Boolean).join(', ') || 'Dhaka, Bangladesh',
-    contentWidth - 32
-  );
-  const itemLines = wrapText(mCtx, itemSummary || 'Packed Order Items', contentWidth - 32);
 
-  const headerH = isMini58 ? 115 : 134;
-  const barcodeH = 148;
-  const codBoxH = 128;
-  const recipientH = 148 + addressLines.length * (isMini58 ? 22 : 26);
-  const itemsH = 86 + Math.max(1, itemLines.length) * (isMini58 ? 20 : 24);
-  const footerH = 72;
-  const totalHeight = Math.max(
-    isMini58 ? 820 : 1200,
-    pad * 2 + headerH + barcodeH + codBoxH + recipientH + itemsH + footerH
-  );
+  const baseLogoTargetH = Math.max(22, Math.round((isDenseFont ? 28 : 34) * logoScale * S));
+  const maxLogoW = Math.max(40, Math.round(110 * logoScale * S));
+  const logoBox = measureBrandLogoBox(receipt, logoImg, baseLogoTargetH, maxLogoW);
+  const hasLogo = logoBox.width > 0;
+  const courierText = getTextOnlyCourierLabel(receipt.courierName || 'Pathao Courier');
+
+  const compute4x6Metrics = (scaleMul: number) => {
+    const rootPx = 14 * effFontScale * S * scaleMul;
+    const em = (m: number) => Math.max(8, Math.round(rootPx * m));
+
+    const bizTitleSize = em(1.0);
+    const bizMetaSize = em(0.74);
+    const showBizTitle = Boolean(trimmedBizName || !hasLogo);
+    const textStackH =
+      (showBizTitle ? Math.round(bizTitleSize * 1.18) : 0) +
+      Math.round(bizMetaSize * 1.2);
+
+    const badgeFontSize = em(0.78);
+    mCtx.font = `700 ${badgeFontSize}px ${monoStack}`;
+    const badgeW = Math.max(120, Math.round(mCtx.measureText(courierText).width + 38));
+    const badgeH = Math.max(32, Math.round(badgeFontSize * 1.2 + 14));
+    const headerPadY = isDenseFont ? Math.round(6 * S) : Math.round(8 * S);
+    const headerH =
+      headerPadY * 2 +
+      (logoPos === 'center'
+        ? (hasLogo ? logoBox.height + 6 : 0) + textStackH + 8 + badgeH
+        : Math.max(hasLogo ? logoBox.height : 0, textStackH, badgeH));
+
+    const barH = Math.round((isDenseFont ? 40 : 48) * S) + 8;
+    const cnSize = em(1.2);
+    const orderLineSize = em(0.74);
+    const barCardPad = Math.round(8 * S);
+    const barcodeCardH = barCardPad * 2 + barH + 8 + Math.round(cnSize * 1.18) + 6 + orderLineSize;
+
+    const codPad = isDenseFont ? Math.round(8 * S) : Math.round(10 * S);
+    const codBoxH = codPad * 2 + em(0.74) + 6 + em(2.05) + 8 + em(0.74);
+
+    const addrSize = em(0.8);
+    const addrLineH = Math.round(addrSize * 1.25);
+    mCtx.font = `400 ${addrSize}px ${fontStack}`;
+    const addressLines = wrapText(
+      mCtx,
+      receipt.customerAddress || receipt.customerDistrict || '',
+      contentWidth - Math.round(20 * S)
+    ).slice(0, 2);
+
+    const shipPad = isDenseFont ? Math.round(8 * S) : Math.round(10 * S);
+    const recipientH =
+      shipPad * 2 +
+      em(0.7) +
+      6 +
+      Math.round(em(1.06) * 1.2) +
+      4 +
+      Math.round(em(0.95) * 1.2) +
+      (zoneLine ? 4 + Math.round(em(0.8) * 1.2) : 0) +
+      (addressLines.length > 0 ? 4 + addressLines.length * addrLineH : 0);
+
+    const itemLineH = Math.round(em(0.8) * 1.25);
+    const itemsH = 14 + itemLineH * 2;
+    const topStripeH = Math.round(6 * S);
+    const fixedUsedH =
+      4 + topStripeH + headerH + 2 + padX * 2 + barcodeCardH + codBoxH + recipientH + itemsH + 4;
+
+    return {
+      em,
+      topStripeH,
+      headerPadY,
+      headerH,
+      bizTitleSize,
+      bizMetaSize,
+      showBizTitle,
+      textStackH,
+      badgeFontSize,
+      badgeW,
+      badgeH,
+      barCardPad,
+      barH,
+      cnSize,
+      orderLineSize,
+      barcodeCardH,
+      codPad,
+      codBoxH,
+      addrSize,
+      addrLineH,
+      addressLines,
+      shipPad,
+      recipientH,
+      itemLineH,
+      itemsH,
+      fixedUsedH,
+    };
+  };
+
+  let m = compute4x6Metrics(1);
+  if (m.fixedUsedH + 24 > totalHeight) {
+    const shrink = Math.max(0.68, (totalHeight - 160) / Math.max(200, m.fixedUsedH - 160));
+    m = compute4x6Metrics(shrink);
+  }
+  const slack = Math.max(16, totalHeight - m.fixedUsedH);
+  const bodyGap = slack / 3;
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -410,188 +1294,223 @@ async function renderStickerToCanvas(
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, width, totalHeight);
 
-  // Outer Label Border
-  ctx.strokeStyle = border;
-  ctx.lineWidth = 4;
-  ctx.strokeRect(12, 12, width - 24, totalHeight - 24);
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(2, 2, width - 4, totalHeight - 4, 14);
+  ctx.clip();
 
-  // Header Band
-  ctx.fillStyle = headerBg;
-  ctx.fillRect(14, 14, width - 28, headerH);
   ctx.fillStyle = accent;
-  ctx.fillRect(14, 14, width - 28, 10);
+  ctx.fillRect(0, 0, width, m.topStripeH + 2);
 
-  let hx = pad;
-  if (receipt.logoType === 'uploaded' && logoImg) {
-    ctx.save();
-    ctx.beginPath();
-    ctx.roundRect(pad, 38, 60, 60, 8);
-    ctx.clip();
-    ctx.drawImage(logoImg, pad, 38, 60, 60);
-    ctx.restore();
-    hx += 72;
-  } else if (receipt.logoType === 'monogram') {
-    ctx.fillStyle = accent;
-    ctx.beginPath();
-    ctx.roundRect(pad, 38, 56, 56, 8);
-    ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `700 ${sz(20)}px ${fontStack}`;
+  const headerTop = m.topStripeH + 2;
+  ctx.fillStyle = headerBg;
+  ctx.fillRect(0, headerTop, width, m.headerH);
+
+  const metaStr = [trimmedBizPhone, `${totalQty} pcs · ${weightVal} kg`].filter(Boolean).join(' · ');
+  const badgeY = headerTop + Math.round((m.headerH - m.badgeH) / 2);
+
+  if (logoPos === 'center') {
+    let cy = headerTop + m.headerPadY;
+    if (hasLogo) {
+      drawBrandLogoBox(ctx, width / 2 - logoBox.width / 2, cy, logoBox.height, logoBox.width, receipt, logoImg, accent, fontStack, true);
+      cy += logoBox.height + 6;
+    }
     ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(
-      (receipt.logoText || receipt.businessName.slice(0, 2) || 'ET').toUpperCase(),
-      pad + 28,
-      66
-    );
+    if (m.showBizTitle) {
+      ctx.fillStyle = headerInk;
+      ctx.font = `700 ${m.bizTitleSize}px ${fontStack}`;
+      ctx.fillText((trimmedBizName || 'Your Store').slice(0, 26), width / 2, cy + m.bizTitleSize * 0.85);
+      cy += Math.round(m.bizTitleSize * 1.18);
+    }
+    ctx.fillStyle = headerMuted;
+    ctx.font = `400 ${m.bizMetaSize}px ${monoStack}`;
+    ctx.fillText(metaStr, width / 2, cy + m.bizMetaSize * 0.85);
+    cy += Math.round(m.bizMetaSize * 1.2) + 8;
     ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    hx += 68;
+    drawTextCourierBadge(ctx, width / 2 - m.badgeW / 2, cy, m.badgeW, m.badgeH, receipt.courierName || 'Pathao Courier', accent, monoStack, m.badgeFontSize);
+  } else {
+    const contentMidY = headerTop + m.headerH / 2;
+    drawTextCourierBadge(ctx, width - innerLeft - m.badgeW, badgeY, m.badgeW, m.badgeH, receipt.courierName || 'Pathao Courier', accent, monoStack, m.badgeFontSize);
+
+    if (logoPos === 'right') {
+      let rx = width - innerLeft - m.badgeW - 20;
+      if (hasLogo) {
+        drawBrandLogoBox(ctx, rx - logoBox.width, Math.round(contentMidY - logoBox.height / 2), logoBox.height, logoBox.width, receipt, logoImg, accent, fontStack, true);
+        rx -= logoBox.width + 14;
+      }
+      let ty = Math.round(contentMidY - m.textStackH / 2);
+      ctx.textAlign = 'right';
+      if (m.showBizTitle) {
+        ctx.fillStyle = headerInk;
+        ctx.font = `700 ${m.bizTitleSize}px ${fontStack}`;
+        ctx.fillText((trimmedBizName || 'Your Store').slice(0, 24), rx, ty + m.bizTitleSize * 0.88);
+        ty += Math.round(m.bizTitleSize * 1.18);
+      }
+      ctx.fillStyle = headerMuted;
+      ctx.font = `400 ${m.bizMetaSize}px ${monoStack}`;
+      ctx.fillText(metaStr, rx, ty + m.bizMetaSize * 0.85);
+      ctx.textAlign = 'left';
+    } else {
+      let hx = innerLeft;
+      if (hasLogo) {
+        drawBrandLogoBox(ctx, hx, Math.round(contentMidY - logoBox.height / 2), logoBox.height, logoBox.width, receipt, logoImg, accent, fontStack, true);
+        hx += logoBox.width + 14;
+      }
+      let ty = Math.round(contentMidY - m.textStackH / 2);
+      if (m.showBizTitle) {
+        ctx.fillStyle = headerInk;
+        ctx.font = `700 ${m.bizTitleSize}px ${fontStack}`;
+        ctx.fillText((trimmedBizName || 'Your Store').slice(0, 24), hx, ty + m.bizTitleSize * 0.88);
+        ty += Math.round(m.bizTitleSize * 1.18);
+      }
+      ctx.fillStyle = headerMuted;
+      ctx.font = `400 ${m.bizMetaSize}px ${monoStack}`;
+      ctx.fillText(metaStr, hx, ty + m.bizMetaSize * 0.85);
+    }
   }
 
-  ctx.fillStyle = headerInk;
-  ctx.font = `700 ${sz(isMini58 ? 20 : 25)}px ${fontStack}`;
-  ctx.fillText((receipt.businessName || 'EkTally').slice(0, 24), hx, 62);
-
-  ctx.fillStyle = headerMuted;
-  ctx.font = `500 ${sz(isMini58 ? 12 : 14)}px ${monoStack}`;
-  ctx.fillText(
-    [receipt.businessPhone, receipt.issueDate].filter(Boolean).join(' · '),
-    hx,
-    88
-  );
-
-  ctx.fillStyle = accent;
-  ctx.font = `700 ${sz(isMini58 ? 11 : 13)}px ${monoStack}`;
-  ctx.fillText(
-    `${(receipt.courierName || 'PATHAO COURIER').toUpperCase()} · ${totalQty} PCS · ${weightVal} KG`,
-    hx,
-    114
-  );
-
-  let y = 14 + headerH;
+  let y = headerTop + m.headerH;
   ctx.strokeStyle = border;
-  ctx.lineWidth = 2;
+  ctx.lineWidth = 3;
   ctx.beginPath();
-  ctx.moveTo(14, y);
-  ctx.lineTo(width - 14, y);
+  ctx.moveTo(0, y);
+  ctx.lineTo(width, y);
   ctx.stroke();
 
-  // Barcode + Pathao IDs section
-  y += 20;
-  drawCanvasBarcode(ctx, pad, y, contentWidth, 62, consignmentLabel, ink);
-  y += 82;
-
-  ctx.fillStyle = ink;
-  ctx.font = `700 ${sz(isMini58 ? 14 : 18)}px ${monoStack}`;
-  ctx.textAlign = 'center';
-  ctx.fillText(`CN: ${consignmentLabel}`, width / 2, y);
-  y += 24;
-  ctx.fillStyle = muted;
-  ctx.font = `600 ${sz(isMini58 ? 12 : 14)}px ${monoStack}`;
-  ctx.fillText(`Order ID: ${orderIdLabel}`, width / 2, y);
-  ctx.textAlign = 'left';
-
-  y += 20;
-
-  // Prominent COD / Total Amount Card
+  // 1. Barcode Card
+  y += 2 + padX;
   ctx.fillStyle = surface;
   ctx.beginPath();
-  ctx.roundRect(pad, y, contentWidth, codBoxH, 10);
+  ctx.roundRect(innerLeft, y, contentWidth, m.barcodeCardH, 10);
+  ctx.fill();
+  ctx.strokeStyle = subtleBorder;
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+
+  drawCanvasBarcode(ctx, innerLeft + m.barCardPad, y + m.barCardPad, contentWidth - m.barCardPad * 2, m.barH, consignmentLabel);
+
+  ctx.fillStyle = ink;
+  ctx.font = `800 ${m.cnSize}px ${monoStack}`;
+  ctx.textAlign = 'center';
+  ctx.fillText(consignmentLabel, width / 2, y + m.barCardPad + m.barH + 8 + m.cnSize * 0.82);
+
+  ctx.fillStyle = muted;
+  ctx.font = `500 ${m.orderLineSize}px ${monoStack}`;
+  ctx.fillText(`Order ID: ${orderIdLabel} · ${receipt.issueDate}`, width / 2, y + m.barcodeCardH - m.barCardPad);
+  ctx.textAlign = 'left';
+
+  y += m.barcodeCardH + bodyGap;
+
+  // 2. COD Card
+  ctx.fillStyle = surface;
+  ctx.beginPath();
+  ctx.roundRect(innerLeft, y, contentWidth, m.codBoxH, 14);
   ctx.fill();
   ctx.strokeStyle = accent;
-  ctx.lineWidth = 3;
+  ctx.lineWidth = 3.5;
   ctx.stroke();
 
   ctx.fillStyle = accent;
-  ctx.font = `700 ${sz(isMini58 ? 12 : 13)}px ${monoStack}`;
+  ctx.font = `700 ${m.em(0.74)}px ${monoStack}`;
   ctx.textAlign = 'center';
   ctx.fillText(
-    codAmount > 0 ? 'COLLECT AMOUNT (COD)' : 'PAID IN FULL (COD ৳0)',
+    codAmount > 0 ? 'COD / AMOUNT TO COLLECT' : 'PREPAID / COLLECT ৳0',
     width / 2,
-    y + 30
+    y + m.codPad + m.em(0.74) * 0.85
   );
 
   ctx.fillStyle = ink;
-  ctx.font = `700 ${sz(isMini58 ? 32 : 40)}px ${monoStack}`;
-  ctx.fillText(formatMoney(codAmount, receipt.currency), width / 2, y + 78);
+  ctx.font = `800 ${m.em(2.05)}px ${monoStack}`;
+  ctx.fillText(
+    formatMoney(codAmount, receipt.currency),
+    width / 2,
+    y + m.codPad + m.em(0.74) + 6 + m.em(2.05) * 0.82
+  );
 
   ctx.fillStyle = muted;
-  ctx.font = `500 ${sz(isMini58 ? 12 : 14)}px ${monoStack}`;
+  ctx.font = `500 ${m.em(0.74)}px ${monoStack}`;
   ctx.fillText(
-    `Order Total: ${formatMoney(receipt.grandTotal, receipt.currency)}  ·  Paid: ${formatMoney(receipt.paidAmount, receipt.currency)}`,
+    `Order Total: ${formatMoney(receipt.grandTotal, receipt.currency)} · Paid: ${formatMoney(receipt.paidAmount, receipt.currency)}`,
     width / 2,
-    y + 108
+    y + m.codBoxH - m.codPad
   );
   ctx.textAlign = 'left';
 
-  y += codBoxH + 22;
+  y += m.codBoxH + bodyGap;
 
-  // Ship To / Customer Block
+  // 3. Ship To Card
   ctx.fillStyle = surface;
   ctx.beginPath();
-  ctx.roundRect(pad, y, contentWidth, recipientH - 12, 10);
+  ctx.roundRect(innerLeft, y, contentWidth, m.recipientH, 14);
   ctx.fill();
   ctx.strokeStyle = subtleBorder;
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = 1.8;
   ctx.stroke();
 
-  let ry = y + 28;
+  const shipInnerX = innerLeft + Math.round(10 * S);
+  let ry = y + m.shipPad + m.em(0.7) * 0.85;
   ctx.fillStyle = accent;
-  ctx.font = `700 ${sz(12)}px ${monoStack}`;
-  ctx.fillText('SHIP TO / RECIPIENT', pad + 18, ry);
-  ry += 32;
+  ctx.font = `700 ${m.em(0.7)}px ${monoStack}`;
+  ctx.fillText('SHIP TO / RECIPIENT', shipInnerX, ry);
 
+  ry += 6 + m.em(1.06) * 0.88;
   ctx.fillStyle = ink;
-  ctx.font = `700 ${sz(isMini58 ? 21 : 26)}px ${fontStack}`;
-  ctx.fillText((receipt.customerName || 'Customer Name').slice(0, 32), pad + 18, ry);
-  ry += 30;
+  ctx.font = `700 ${m.em(1.06)}px ${fontStack}`;
+  ctx.fillText((receipt.customerName || 'Customer Name').slice(0, 32), shipInnerX, ry);
 
+  ry += Math.round(m.em(1.06) * 0.3) + 4 + m.em(0.95) * 0.85;
   ctx.fillStyle = ink;
-  ctx.font = `700 ${sz(isMini58 ? 17 : 21)}px ${monoStack}`;
-  ctx.fillText(receipt.customerPhone || 'No Phone', pad + 18, ry);
-  ry += 28;
+  ctx.font = `700 ${m.em(0.95)}px ${monoStack}`;
+  ctx.fillText(receipt.customerPhone || 'No Phone Provided', shipInnerX, ry);
 
-  ctx.fillStyle = muted;
-  ctx.font = `500 ${sz(isMini58 ? 14 : 17)}px ${fontStack}`;
-  addressLines.forEach((line) => {
-    ctx.fillText(line, pad + 18, ry);
-    ry += isMini58 ? 22 : 26;
-  });
+  if (zoneLine) {
+    ry += Math.round(m.em(0.95) * 0.35) + 4 + m.em(0.8) * 0.85;
+    ctx.fillStyle = accent;
+    ctx.font = `600 ${m.em(0.8)}px ${fontStack}`;
+    ctx.fillText(zoneLine.slice(0, 48), shipInnerX, ry);
+  }
 
-  y += recipientH + 12;
+  if (m.addressLines.length > 0) {
+    ry += (zoneLine ? Math.round(m.em(0.8) * 0.35) : Math.round(m.em(0.95) * 0.35)) + 4 + m.addrSize * 0.85;
+    ctx.fillStyle = muted;
+    ctx.font = `400 ${m.addrSize}px ${fontStack}`;
+    m.addressLines.forEach((line, idx) => {
+      ctx.fillText(line, shipInnerX, ry + idx * m.addrLineH);
+    });
+  }
 
-  // Packed Items Summary
+  y += m.recipientH + bodyGap;
+
+  // 4. Packed Items Summary
   ctx.strokeStyle = subtleBorder;
   ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.moveTo(pad, y);
-  ctx.lineTo(width - pad, y);
+  ctx.moveTo(innerLeft, y);
+  ctx.lineTo(width - innerLeft, y);
   ctx.stroke();
 
-  y += 26;
-  ctx.fillStyle = accent;
-  ctx.font = `700 ${sz(12)}px ${monoStack}`;
-  ctx.fillText(`PACKED ITEMS (${totalQty} PCS · ${weightVal} KG)`, pad, y);
-  y += 26;
-
-  ctx.fillStyle = ink;
-  ctx.font = `500 ${sz(isMini58 ? 13 : 16)}px ${fontStack}`;
-  itemLines.forEach((line) => {
-    ctx.fillText(line, pad, y);
-    y += isMini58 ? 20 : 24;
-  });
-
-  // Footer
-  ctx.fillStyle = muted;
-  ctx.font = `400 ${sz(isMini58 ? 11 : 13)}px ${fontStack}`;
-  ctx.textAlign = 'center';
-  ctx.fillText(
-    (receipt.businessAddress || receipt.footerNote || 'Thank you for shopping with us!').slice(0, 68),
-    width / 2,
-    totalHeight - 32
+  drawInlinePrefixLines(
+    ctx,
+    `ITEMS (${totalQty} PCS · ${weightVal} KG): `,
+    itemSummarySpaced || 'Item ×1',
+    innerLeft,
+    y + 12 + m.itemLineH * 0.8,
+    contentWidth,
+    m.itemLineH,
+    `700 ${m.em(0.72)}px ${monoStack}`,
+    accent,
+    `500 ${m.em(0.8)}px ${fontStack}`,
+    ink,
+    2
   );
-  ctx.textAlign = 'left';
+
+  ctx.restore();
+
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.roundRect(2, 2, width - 4, totalHeight - 4, 14);
+  ctx.stroke();
 
   return canvas;
 }
@@ -599,10 +1518,19 @@ async function renderStickerToCanvas(
 async function renderReceiptToCanvas(
   receipt: CustomerReceiptFormValues
 ): Promise<HTMLCanvasElement> {
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    try {
+      await document.fonts.ready;
+    } catch {
+      // ignore font wait errors
+    }
+  }
+
   const isStickerMode =
     Boolean(receipt.isCourierSticker) ||
     receipt.paperStyle === 'sticker_4x6' ||
-    receipt.paperStyle === 'sticker_3x2';
+    receipt.paperStyle === 'sticker_3x2' ||
+    receipt.paperStyle === 'sticker_2x3';
   if (isStickerMode) {
     return renderStickerToCanvas(receipt);
   }
@@ -613,9 +1541,10 @@ async function renderReceiptToCanvas(
   const isA5 = receipt.paperStyle === 'a5_half';
   const isDark = receipt.paperStyle === 'dark_luxury';
 
-  const scaleFactor =
-    receipt.fontSizeScale === 'sm' ? 0.92 : receipt.fontSizeScale === 'lg' ? 1.12 : 1;
-  const sz = (n: number) => Math.round(n * scaleFactor);
+  const scaleFactor = resolveFontScaleFactor(receipt.fontSizeScale);
+  const logoScale = resolveLogoScaleFactor(receipt.logoSize);
+  const sz = (n: number) => Math.max(8, Math.round(n * scaleFactor));
+  const logoPos = receipt.logoPosition || 'left';
 
   const width = isMini58 ? 560 : isThermal ? 720 : isA5 ? 900 : 1120;
   const pad = isMini58 ? 30 : isThermal ? 44 : isA5 ? 52 : 68;
@@ -642,12 +1571,17 @@ async function renderReceiptToCanvas(
   const headerInk = headerIsDark ? '#f4f4f5' : '#0f172a';
   const headerMuted = headerIsDark ? '#a1a1aa' : '#475569';
 
-  const logoSizePx =
-    receipt.logoSize === 'sm' ? 52 : receipt.logoSize === 'lg' ? 88 : 68;
+  const logoSizePx = Math.max(34, Math.round(68 * logoScale));
 
   const resolvedLogoSrc = resolveReceiptLogoUrl(receipt.logoDataUrl, headerIsDark);
   const logoImg =
     receipt.logoType === 'uploaded' ? await loadLogoImage(resolvedLogoSrc) : null;
+  const trimmedBizName = (receipt.businessName || '').trim();
+  const hasVisibleLogo =
+    (receipt.logoType === 'uploaded' && Boolean(logoImg)) ||
+    receipt.logoType === 'monogram';
+  const showBizTitle = Boolean(trimmedBizName || !hasVisibleLogo);
+  const displayBizTitle = trimmedBizName || 'Your Business Name';
 
   const measureCanvas = document.createElement('canvas');
   const mCtx = measureCanvas.getContext('2d')!;
@@ -662,19 +1596,27 @@ async function renderReceiptToCanvas(
     isThermal ? contentWidth - 40 : contentWidth * 0.46
   );
 
-  const isCenteredHeader = receipt.logoPosition === 'center' || isThermal;
+  const isCenteredHeader = logoPos === 'center';
+  const titleOffset = showBizTitle ? sz(30) : 0;
   const headerHeight = isCenteredHeader
-    ? (receipt.logoType !== 'minimal_text' ? logoSizePx + 18 : 0) + 195
+    ? (hasVisibleLogo ? logoSizePx + 22 : 0) + titleOffset + sz(15) + sz(13) + 95
+    : isThermal
+    ? (hasVisibleLogo ? logoSizePx + 20 : 0) + titleOffset + sz(14) + sz(13) + 110
     : Math.max(185, logoSizePx + 110);
   const hasPathaoIds = Boolean(receipt.pathaoConsignmentId || receipt.pathaoOrderId);
+  const addrLineStep = Math.round(sz(14) * 1.45);
   const customerHeight = isThermal
-    ? 190 + addressLines.length * 24 + (hasPathaoIds ? 38 : 0)
-    : Math.max(hasPathaoIds ? 185 : 155, 118 + addressLines.length * 24);
+    ? 235 + addressLines.length * addrLineStep + (hasPathaoIds ? 28 : 0)
+    : Math.max(
+        hasPathaoIds ? 180 : 155,
+        118 + addressLines.length * addrLineStep
+      );
   const tableHeaderHeight = 46;
-  const rowHeight = isThermal ? 58 : 54;
+  const rowHeight = Math.max(54, Math.round(sz(15) * 3.5));
   const itemsHeight = receipt.items.length * rowHeight;
-  const totalsHeight = 240;
-  const footerHeight = 96 + footerLines.length * 24;
+  const totalsHeight = Math.max(240, Math.round(240 * Math.max(1, scaleFactor * 0.92)));
+  const footerLineStep = Math.round(sz(14) * 1.55);
+  const footerHeight = 96 + footerLines.length * footerLineStep;
 
   const totalHeight =
     pad * 2 +
@@ -701,66 +1643,55 @@ async function renderReceiptToCanvas(
 
   let y = 34;
 
-  const uploadedLogoWidth =
-    receipt.logoType === 'uploaded' && logoImg
-      ? Math.min(
-          Math.round(logoSizePx * 2.4),
-          Math.max(
-            logoSizePx,
-            Math.round(logoSizePx * (logoImg.naturalWidth / Math.max(1, logoImg.naturalHeight)))
-          )
-        )
-      : logoSizePx;
-
-  const drawLogoAt = (lx: number, ly: number) => {
-    if (receipt.logoType === 'uploaded' && logoImg) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.roundRect(lx, ly, uploadedLogoWidth, logoSizePx, 10);
-      ctx.clip();
-      ctx.drawImage(logoImg, lx, ly, uploadedLogoWidth, logoSizePx);
-      ctx.restore();
-    } else if (receipt.logoType === 'monogram') {
-      ctx.fillStyle = accent;
-      ctx.beginPath();
-      ctx.roundRect(lx, ly, logoSizePx, logoSizePx, 12);
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.font = `700 ${Math.round(logoSizePx * 0.36)}px ${fontStack}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      const mono = (receipt.logoText || receipt.businessName.slice(0, 2) || 'BD').toUpperCase();
-      ctx.fillText(mono, lx + logoSizePx / 2, ly + logoSizePx / 2 + 1);
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'alphabetic';
-    }
-  };
+  const logoBox = measureBrandLogoBox(
+    receipt,
+    logoImg,
+    logoSizePx,
+    Math.round(logoSizePx * 2.8)
+  );
+  const uploadedLogoWidth = logoBox.width;
+  const uploadedLogoHeight = logoBox.height;
 
   const memoTitle = (receipt.memoTitle || 'OFFICIAL RECEIPT').toUpperCase();
   const dateTimeStr = [receipt.issueDate, receipt.issueTime].filter(Boolean).join(' · ');
 
-  if (receipt.logoPosition === 'center' && !isThermal) {
+  if (logoPos === 'center') {
     let cy = y;
-    if (receipt.logoType !== 'minimal_text') {
-      drawLogoAt(width / 2 - uploadedLogoWidth / 2, cy);
-      cy += logoSizePx + 18;
+    if (hasVisibleLogo && uploadedLogoWidth > 0) {
+      drawBrandLogoBox(
+        ctx,
+        width / 2 - uploadedLogoWidth / 2,
+        cy,
+        uploadedLogoHeight,
+        uploadedLogoWidth,
+        receipt,
+        logoImg,
+        accent,
+        fontStack
+      );
+      cy += uploadedLogoHeight + 18;
     }
     ctx.textAlign = 'center';
-    ctx.fillStyle = headerInk;
-    ctx.font = `700 ${sz(28)}px ${fontStack}`;
-    ctx.fillText(receipt.businessName, width / 2, cy + 20);
+    if (showBizTitle) {
+      ctx.fillStyle = headerInk;
+      ctx.font = `700 ${sz(isMini58 ? 22 : 28)}px ${fontStack}`;
+      ctx.fillText(displayBizTitle, width / 2, cy + sz(20));
+      cy += sz(30);
+    }
 
     if (receipt.businessTagline) {
       ctx.fillStyle = headerMuted;
       ctx.font = `400 ${sz(15)}px ${fontStack}`;
-      ctx.fillText(receipt.businessTagline, width / 2, cy + 44);
+      ctx.fillText(receipt.businessTagline, width / 2, cy + sz(16));
+      cy += sz(22);
     }
 
     const bizContact = [receipt.businessPhone, receipt.businessAddress].filter(Boolean).join(' · ');
     if (bizContact) {
       ctx.fillStyle = headerMuted;
       ctx.font = `400 ${sz(13)}px ${fontStack}`;
-      ctx.fillText(bizContact, width / 2, cy + 66);
+      ctx.fillText(bizContact, width / 2, cy + sz(16));
+      cy += sz(22);
     }
 
     ctx.fillStyle = accent;
@@ -768,59 +1699,109 @@ async function renderReceiptToCanvas(
     ctx.fillText(
       `${memoTitle} · #${receipt.receiptNumber} · ${dateTimeStr}`,
       width / 2,
-      cy + 94
+      cy + sz(20)
     );
     ctx.textAlign = 'left';
-  } else {
-    let textStartX = pad;
-    if (receipt.logoType !== 'minimal_text') {
-      drawLogoAt(pad, y);
-      if (!isThermal) {
-        textStartX = pad + uploadedLogoWidth + 18;
-      }
+  } else if (isThermal) {
+    // Thermal Left or Right Logo Alignment
+    if (hasVisibleLogo && uploadedLogoWidth > 0) {
+      const lx = logoPos === 'right' ? width - pad - uploadedLogoWidth : pad;
+      drawBrandLogoBox(ctx, lx, y, uploadedLogoHeight, uploadedLogoWidth, receipt, logoImg, accent, fontStack);
     }
 
-    const textYOffset = isThermal && receipt.logoType !== 'minimal_text' ? logoSizePx + 16 : 0;
+    let ty = y + (hasVisibleLogo ? uploadedLogoHeight + 18 : 0);
+    const tx = logoPos === 'right' ? width - pad : pad;
+    ctx.textAlign = logoPos === 'right' ? 'right' : 'left';
 
-    ctx.fillStyle = headerInk;
-    ctx.font = `700 ${sz(isMini58 ? 21 : isThermal ? 25 : 29)}px ${fontStack}`;
-    ctx.fillText(receipt.businessName, textStartX, y + textYOffset + 24);
+    if (showBizTitle) {
+      ctx.fillStyle = headerInk;
+      ctx.font = `700 ${sz(isMini58 ? 21 : 25)}px ${fontStack}`;
+      ctx.fillText(displayBizTitle, tx, ty + 24);
+      ty += 30;
+    }
 
     if (receipt.businessTagline) {
       ctx.fillStyle = headerMuted;
       ctx.font = `400 ${sz(14)}px ${fontStack}`;
-      ctx.fillText(receipt.businessTagline, textStartX, y + textYOffset + 48);
+      ctx.fillText(receipt.businessTagline, tx, ty + 20);
+      ty += 24;
     }
 
     const bizContact = [receipt.businessPhone, receipt.businessAddress].filter(Boolean).join(' · ');
     if (bizContact) {
       ctx.fillStyle = headerMuted;
       ctx.font = `400 ${sz(13)}px ${fontStack}`;
-      ctx.fillText(bizContact, textStartX, y + textYOffset + 70);
+      ctx.fillText(bizContact, tx, ty + 20);
+      ty += 26;
     }
 
-    if (!isThermal) {
-      ctx.textAlign = 'right';
-      ctx.fillStyle = accent;
-      ctx.font = `700 ${sz(13)}px ${monoStack}`;
-      ctx.fillText(memoTitle, width - pad, y + 18);
-
-      ctx.fillStyle = headerInk;
-      ctx.font = `600 ${sz(19)}px ${monoStack}`;
-      ctx.fillText(receipt.receiptNumber, width - pad, y + 46);
-
-      ctx.fillStyle = headerMuted;
-      ctx.font = `400 ${sz(13)}px ${monoStack}`;
-      ctx.fillText(`Issued: ${dateTimeStr}`, width - pad, y + 70);
-      ctx.textAlign = 'left';
+    ctx.fillStyle = accent;
+    ctx.font = `700 ${sz(13)}px ${monoStack}`;
+    ctx.fillText(`${memoTitle} # ${receipt.receiptNumber}`, tx, ty + 22);
+    ctx.fillStyle = headerMuted;
+    ctx.font = `400 ${sz(12)}px ${monoStack}`;
+    ctx.fillText(`${dateTimeStr} · ${receipt.paymentMethod}`, tx, ty + 44);
+    ctx.textAlign = 'left';
+  } else {
+    // A4 / A5 Left or Right Logo Alignment
+    let textStartX = pad;
+    if (logoPos === 'right') {
+      if (hasVisibleLogo && uploadedLogoWidth > 0) {
+        const bizLogoX = Math.round(width * 0.52) - uploadedLogoWidth;
+        drawBrandLogoBox(
+          ctx,
+          bizLogoX,
+          y,
+          uploadedLogoHeight,
+          uploadedLogoWidth,
+          receipt,
+          logoImg,
+          accent,
+          fontStack
+        );
+      }
     } else {
-      ctx.fillStyle = accent;
-      ctx.font = `700 ${sz(13)}px ${monoStack}`;
-      ctx.fillText(`${memoTitle} # ${receipt.receiptNumber}`, pad, y + textYOffset + 102);
-      ctx.fillStyle = headerMuted;
-      ctx.font = `400 ${sz(12)}px ${monoStack}`;
-      ctx.fillText(`${dateTimeStr} · ${receipt.paymentMethod}`, pad, y + textYOffset + 124);
+      if (hasVisibleLogo && uploadedLogoWidth > 0) {
+        drawBrandLogoBox(ctx, pad, y, uploadedLogoHeight, uploadedLogoWidth, receipt, logoImg, accent, fontStack);
+        textStartX = pad + uploadedLogoWidth + 18;
+      }
     }
+
+    let ty = y;
+    if (showBizTitle) {
+      ctx.fillStyle = headerInk;
+      ctx.font = `700 ${sz(29)}px ${fontStack}`;
+      ctx.fillText(displayBizTitle, textStartX, ty + 24);
+      ty += 34;
+    }
+
+    if (receipt.businessTagline) {
+      ctx.fillStyle = headerMuted;
+      ctx.font = `400 ${sz(14)}px ${fontStack}`;
+      ctx.fillText(receipt.businessTagline, textStartX, ty + 18);
+      ty += 24;
+    }
+
+    const bizContact = [receipt.businessPhone, receipt.businessAddress].filter(Boolean).join(' · ');
+    if (bizContact) {
+      ctx.fillStyle = headerMuted;
+      ctx.font = `400 ${sz(13)}px ${fontStack}`;
+      ctx.fillText(bizContact, textStartX, ty + 18);
+    }
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = accent;
+    ctx.font = `700 ${sz(13)}px ${monoStack}`;
+    ctx.fillText(memoTitle, width - pad, y + 18);
+
+    ctx.fillStyle = headerInk;
+    ctx.font = `600 ${sz(19)}px ${monoStack}`;
+    ctx.fillText(receipt.receiptNumber, width - pad, y + 46);
+
+    ctx.fillStyle = headerMuted;
+    ctx.font = `400 ${sz(13)}px ${monoStack}`;
+    ctx.fillText(`Issued: ${dateTimeStr}`, width - pad, y + 70);
+    ctx.textAlign = 'left';
   }
 
   y = headerHeight + 18;
@@ -859,7 +1840,7 @@ async function renderReceiptToCanvas(
   }
 
   addressLines.forEach((line, idx) => {
-    ctx.fillText(line, pad + 20, innerY + 76 + idx * 22);
+    ctx.fillText(line, pad + 20, innerY + 76 + idx * addrLineStep);
   });
 
   if (!isThermal) {
@@ -883,11 +1864,12 @@ async function renderReceiptToCanvas(
       innerY + 28
     );
 
+    let extraY = innerY + 52;
     ctx.fillStyle = muted;
     ctx.font = `400 ${sz(14)}px ${fontStack}`;
-    ctx.fillText(`Method: ${receipt.paymentMethod}`, rightX, innerY + 52);
+    ctx.fillText(`Method: ${receipt.paymentMethod}`, rightX, extraY);
+    extraY += 24;
 
-    let extraY = innerY + 76;
     if (receipt.pathaoConsignmentId || receipt.pathaoOrderId) {
       ctx.fillStyle = muted;
       ctx.font = `500 ${sz(12)}px ${monoStack}`;
@@ -908,19 +1890,40 @@ async function renderReceiptToCanvas(
     ctx.font = `700 ${sz(14)}px ${monoStack}`;
     ctx.fillText(`STATUS: ${receipt.status.toUpperCase()}`, rightX, extraY);
     ctx.textAlign = 'left';
-  } else if (hasPathaoIds) {
+  } else {
+    let thermalExtraY = innerY + 80 + addressLines.length * addrLineStep;
+    const zoneLabel =
+      receipt.deliveryZone === 'inside_dhaka'
+        ? 'Inside Dhaka'
+        : receipt.deliveryZone === 'outside_dhaka'
+        ? 'Outside Dhaka'
+        : 'Store Pickup';
     ctx.fillStyle = accent;
-    ctx.font = `600 ${sz(12)}px ${monoStack}`;
+    ctx.font = `700 ${sz(11)}px ${monoStack}`;
+    ctx.fillText('DELIVERY & PAYMENT', pad + 20, thermalExtraY);
+    thermalExtraY += 20;
+    ctx.fillStyle = ink;
+    ctx.font = `600 ${sz(14)}px ${fontStack}`;
     ctx.fillText(
-      [
-        receipt.pathaoConsignmentId ? `CN: ${receipt.pathaoConsignmentId}` : '',
-        receipt.pathaoOrderId ? `Order: ${receipt.pathaoOrderId}` : '',
-      ]
-        .filter(Boolean)
-        .join(' · '),
+      `${zoneLabel}${receipt.courierName ? ` · ${receipt.courierName}` : ''} (${receipt.status.toUpperCase()})`,
       pad + 20,
-      innerY + 86 + addressLines.length * 22
+      thermalExtraY
     );
+    thermalExtraY += 22;
+    if (hasPathaoIds) {
+      ctx.fillStyle = muted;
+      ctx.font = `600 ${sz(12)}px ${monoStack}`;
+      ctx.fillText(
+        [
+          receipt.pathaoConsignmentId ? `CN: ${receipt.pathaoConsignmentId}` : '',
+          receipt.pathaoOrderId ? `Order: ${receipt.pathaoOrderId}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        pad + 20,
+        thermalExtraY
+      );
+    }
   }
 
   y += customerHeight;
@@ -1020,7 +2023,7 @@ async function renderReceiptToCanvas(
     ctx.font = `${bold ? '700' : '500'} ${sz(bold ? 20 : 15)}px ${monoStack}`;
     ctx.fillText(val, width - pad, y);
     ctx.textAlign = 'left';
-    y += bold ? 32 : 26;
+    y += bold ? Math.max(32, sz(26)) : Math.max(26, sz(20));
   };
 
   drawTotalRow('Subtotal', formatMoney(receipt.subtotal, receipt.currency));
@@ -1055,7 +2058,7 @@ async function renderReceiptToCanvas(
   ctx.font = `400 ${sz(14)}px ${fontStack}`;
   footerLines.forEach((line) => {
     ctx.fillText(line, pad, y);
-    y += 22;
+    y += footerLineStep;
   });
 
   return canvas;
@@ -1111,7 +2114,7 @@ export async function downloadReceiptAsPdf(
 
   if (receipt.paperStyle === 'sticker_4x6') {
     const mmWidth = 101.6;
-    const mmHeight = Math.max(152.4, Math.round(mmWidth * (canvas.height / canvas.width)));
+    const mmHeight = 152.4;
     const pdf = new jsPDF({
       orientation: 'portrait',
       unit: 'mm',
@@ -1122,13 +2125,40 @@ export async function downloadReceiptAsPdf(
     return;
   }
 
+  if (receipt.paperStyle === 'sticker_2x3') {
+    const pdf = new jsPDF({
+      orientation: 'portrait',
+      unit: 'mm',
+      format: [50.8, 76.2],
+    });
+    const ratio = canvas.width / canvas.height;
+    let drawW = 50.8;
+    let drawH = drawW / ratio;
+    if (drawH > 76.2) {
+      drawH = 76.2;
+      drawW = drawH * ratio;
+    }
+    const offsetX = (50.8 - drawW) / 2;
+    pdf.addImage(dataUrl, 'PNG', offsetX, 0, drawW, drawH, undefined, 'FAST');
+    triggerBlobDownload(pdf.output('blob'), `${receipt.receiptNumber}.pdf`);
+    return;
+  }
+
   if (receipt.paperStyle === 'sticker_3x2') {
     const pdf = new jsPDF({
       orientation: 'landscape',
       unit: 'mm',
       format: [76.2, 50.8],
     });
-    pdf.addImage(dataUrl, 'PNG', 0, 0, 76.2, 50.8, undefined, 'FAST');
+    const ratio = canvas.width / canvas.height;
+    let drawW = 76.2;
+    let drawH = drawW / ratio;
+    if (drawH > 50.8) {
+      drawH = 50.8;
+      drawW = drawH * ratio;
+    }
+    const offsetX = (76.2 - drawW) / 2;
+    pdf.addImage(dataUrl, 'PNG', offsetX, 0, drawW, drawH, undefined, 'FAST');
     triggerBlobDownload(pdf.output('blob'), `${receipt.receiptNumber}.pdf`);
     return;
   }

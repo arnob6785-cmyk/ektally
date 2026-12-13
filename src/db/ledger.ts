@@ -1582,12 +1582,20 @@ export async function upsertPathaoParcelInDb(
 export async function updatePathaoParcelStatusInDb(
   uid: string,
   parcelId: string,
-  orderStatus: string
+  orderStatus: string,
+  deliveryFee?: number
 ) {
   try {
+    const patch: Partial<typeof pathaoParcels.$inferInsert> = {
+      orderStatus,
+      updatedAt: new Date(),
+    };
+    if (typeof deliveryFee === 'number' && Number.isFinite(deliveryFee) && deliveryFee >= 0) {
+      patch.deliveryFee = Math.round(deliveryFee * 100) / 100;
+    }
     await db
       .update(pathaoParcels)
-      .set({ orderStatus, updatedAt: new Date() })
+      .set(patch)
       .where(and(eq(pathaoParcels.id, parcelId), eq(pathaoParcels.userId, uid)));
     return await listPathaoParcelsInDb(uid);
   } catch (error) {

@@ -1,8 +1,684 @@
 var __defProp = Object.defineProperty;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __esm = (fn, res) => function __init() {
+  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+};
 var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, { get: all[name], enumerable: true });
 };
+
+// src/lib/bdLocations.ts
+var bdLocations_exports = {};
+__export(bdLocations_exports, {
+  BD_DISTRICT_ALIASES: () => BD_DISTRICT_ALIASES,
+  BD_ZONES_BY_DISTRICT: () => BD_ZONES_BY_DISTRICT,
+  getAreaSuggestionsForZone: () => getAreaSuggestionsForZone,
+  getZoneSuggestionsForDistrict: () => getZoneSuggestionsForDistrict,
+  parseBdAddressDetails: () => parseBdAddressDetails
+});
+function escapeRegExp(val) {
+  return val.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function containsWholeOrToken(haystackLower, keywordLower) {
+  if (!keywordLower) return false;
+  const escaped = escapeRegExp(keywordLower);
+  const re = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i");
+  return re.test(haystackLower);
+}
+function detectUttaraSectorArea(text2) {
+  const m = text2.match(/\b(?:sector|sec|sect)\.?\s*[-:#]?\s*(\d{1,2})\b/i);
+  if (!m) return null;
+  const num = Number(m[1]);
+  if (num >= 1 && num <= 18) {
+    return `Sector ${num}`;
+  }
+  return null;
+}
+function detectMirpurSectionArea(text2) {
+  const m = text2.match(/\bmirpur\s*[-:#]?\s*(\d{1,2})\b/i);
+  if (!m) return null;
+  const num = Number(m[1]);
+  if ([1, 2, 6, 7, 10, 11, 12, 13, 14].includes(num)) {
+    return `Mirpur ${num}`;
+  }
+  return null;
+}
+function getZoneSuggestionsForDistrict(district) {
+  const canonical = BD_DISTRICT_ALIASES[district.trim().toLowerCase()] || district.trim();
+  const entries = BD_ZONES_BY_DISTRICT[canonical];
+  if (!entries) return [];
+  return entries.map((e) => e.zone);
+}
+function getAreaSuggestionsForZone(district, zone) {
+  const canonical = BD_DISTRICT_ALIASES[district.trim().toLowerCase()] || district.trim();
+  const entries = BD_ZONES_BY_DISTRICT[canonical];
+  if (!entries) return [];
+  const zLower = zone.trim().toLowerCase();
+  if (!zLower) {
+    return entries.flatMap((e) => e.areas);
+  }
+  const match = entries.find(
+    (e) => e.zone.toLowerCase() === zLower || e.zone.toLowerCase().includes(zLower) || e.aliases.some((a) => zLower.includes(a))
+  );
+  return match ? match.areas : entries.flatMap((e) => e.areas);
+}
+function parseBdAddressDetails(address) {
+  const raw = String(address || "").trim();
+  if (raw.length < 3) {
+    return { district: null, zone: null, area: null, matched: false };
+  }
+  const lower = raw.toLowerCase();
+  let detectedDistrict = null;
+  const aliasKeys = Object.keys(BD_DISTRICT_ALIASES).sort((a, b) => b.length - a.length);
+  for (const key of aliasKeys) {
+    if (containsWholeOrToken(lower, key)) {
+      detectedDistrict = BD_DISTRICT_ALIASES[key];
+      break;
+    }
+  }
+  for (const lm of BD_LANDMARK_OVERRIDES) {
+    const sortedKw = [...lm.keywords].sort((a, b) => b.length - a.length);
+    if (sortedKw.some((kw) => containsWholeOrToken(lower, kw))) {
+      return {
+        district: detectedDistrict || lm.district,
+        zone: lm.zone,
+        area: lm.area,
+        matched: true
+      };
+    }
+  }
+  const districtNames = detectedDistrict ? [
+    detectedDistrict,
+    ...Object.keys(BD_ZONES_BY_DISTRICT).filter((d) => d !== detectedDistrict)
+  ] : Object.keys(BD_ZONES_BY_DISTRICT);
+  let bestScore = -1;
+  let bestDistrict = detectedDistrict;
+  let detectedZone = null;
+  let detectedArea = null;
+  for (const distName of districtNames) {
+    const entries = BD_ZONES_BY_DISTRICT[distName] || [];
+    const distBonus = detectedDistrict === distName ? 50 : 0;
+    for (const entry of entries) {
+      let matchedArea = null;
+      let matchedScore = -1;
+      const sortedAreas = [...entry.areas].sort((a, b) => b.length - a.length);
+      for (const areaName of sortedAreas) {
+        if (containsWholeOrToken(lower, areaName.toLowerCase())) {
+          matchedArea = areaName;
+          matchedScore = distBonus + 100 + areaName.length;
+          break;
+        }
+      }
+      const sortedAliases = [...entry.aliases].sort((a, b) => b.length - a.length);
+      for (const alias of sortedAliases) {
+        if (containsWholeOrToken(lower, alias)) {
+          const aliasScore = distBonus + 80 + alias.length;
+          if (aliasScore > matchedScore) {
+            matchedScore = aliasScore;
+          }
+          break;
+        }
+      }
+      if (matchedScore > bestScore) {
+        bestScore = matchedScore;
+        if (!detectedDistrict) bestDistrict = distName;
+        detectedZone = entry.zone;
+        detectedArea = matchedArea;
+      }
+    }
+  }
+  const uttaraSec = detectUttaraSectorArea(raw);
+  if (uttaraSec && (!bestDistrict || bestDistrict === "Dhaka")) {
+    bestDistrict = "Dhaka";
+    detectedZone = "Uttara";
+    detectedArea = uttaraSec;
+  }
+  const mirpurSec = detectMirpurSectionArea(raw);
+  if (mirpurSec && (!bestDistrict || bestDistrict === "Dhaka")) {
+    bestDistrict = "Dhaka";
+    detectedZone = "Mirpur";
+    detectedArea = mirpurSec;
+  }
+  return {
+    district: bestDistrict,
+    zone: detectedZone,
+    area: detectedArea,
+    matched: Boolean(bestDistrict || detectedZone || detectedArea)
+  };
+}
+var BD_DISTRICT_ALIASES, BD_ZONES_BY_DISTRICT, BD_LANDMARK_OVERRIDES;
+var init_bdLocations = __esm({
+  "src/lib/bdLocations.ts"() {
+    BD_DISTRICT_ALIASES = {
+      dhaka: "Dhaka",
+      dacca: "Dhaka",
+      savar: "Dhaka",
+      ashulia: "Dhaka",
+      keraniganj: "Dhaka",
+      keranigonj: "Dhaka",
+      dhamrai: "Dhaka",
+      gazipur: "Gazipur",
+      tongi: "Gazipur",
+      joydebpur: "Gazipur",
+      joydepur: "Gazipur",
+      konabari: "Gazipur",
+      kashimpur: "Gazipur",
+      kaliakoir: "Gazipur",
+      sreepur: "Gazipur",
+      mawna: "Gazipur",
+      narayanganj: "Narayanganj",
+      narayangonj: "Narayanganj",
+      siddhirganj: "Narayanganj",
+      fatullah: "Narayanganj",
+      rupganj: "Narayanganj",
+      rupgonj: "Narayanganj",
+      sonargaon: "Narayanganj",
+      araihazar: "Narayanganj",
+      chattogram: "Chattogram",
+      chittagong: "Chattogram",
+      ctg: "Chattogram",
+      bhatiari: "Chattogram",
+      sitakunda: "Chattogram",
+      hathazari: "Chattogram",
+      patiya: "Chattogram",
+      fatikchhari: "Chattogram",
+      mirsharai: "Chattogram",
+      sylhet: "Sylhet",
+      cumilla: "Cumilla",
+      comilla: "Cumilla",
+      rajshahi: "Rajshahi",
+      khulna: "Khulna",
+      barishal: "Barishal",
+      barisal: "Barishal",
+      rangpur: "Rangpur",
+      mymensingh: "Mymensingh",
+      bogura: "Bogura",
+      bogra: "Bogura",
+      jashore: "Jashore",
+      jessore: "Jashore",
+      brahmanbaria: "Brahmanbaria",
+      bbaria: "Brahmanbaria",
+      chandpur: "Chandpur",
+      feni: "Feni",
+      noakhali: "Noakhali",
+      lakshmipur: "Lakshmipur",
+      luxmipur: "Lakshmipur",
+      laxmipur: "Lakshmipur",
+      coxsbazar: "Cox's Bazar",
+      "cox's bazar": "Cox's Bazar",
+      coxs: "Cox's Bazar",
+      tangail: "Tangail",
+      narsingdi: "Narsingdi",
+      narshingdi: "Narsingdi",
+      manikganj: "Manikganj",
+      munshiganj: "Munshiganj",
+      faridpur: "Faridpur",
+      madaripur: "Madaripur",
+      gopalganj: "Gopalganj",
+      shariatpur: "Shariatpur",
+      rajbari: "Rajbari",
+      kishoreganj: "Kishoreganj",
+      jamalpur: "Jamalpur",
+      sherpur: "Sherpur",
+      netrokona: "Netrokona",
+      pabna: "Pabna",
+      sirajganj: "Sirajganj",
+      natore: "Natore",
+      naogaon: "Naogaon",
+      chapainawabganj: "Chapainawabganj",
+      chapai: "Chapainawabganj",
+      joypurhat: "Joypurhat",
+      dinajpur: "Dinajpur",
+      thakurgaon: "Thakurgaon",
+      panchagarh: "Panchagarh",
+      nilphamari: "Nilphamari",
+      saidpur: "Nilphamari",
+      lalmonirhat: "Lalmonirhat",
+      kurigram: "Kurigram",
+      gaibandha: "Gaibandha",
+      kushtia: "Kushtia",
+      jhenaidah: "Jhenaidah",
+      magura: "Magura",
+      narail: "Narail",
+      chuadanga: "Chuadanga",
+      meherpur: "Meherpur",
+      satkhira: "Satkhira",
+      bagerhat: "Bagerhat",
+      patuakhali: "Patuakhali",
+      bhola: "Bhola",
+      pirojpur: "Pirojpur",
+      barguna: "Barguna",
+      jhalokati: "Jhalokati",
+      habiganj: "Habiganj",
+      moulvibazar: "Moulvibazar",
+      maulvibazar: "Moulvibazar",
+      sunamganj: "Sunamganj",
+      rangamati: "Rangamati",
+      bandarban: "Bandarban",
+      khagrachhari: "Khagrachhari",
+      khagrachari: "Khagrachhari"
+    };
+    BD_ZONES_BY_DISTRICT = {
+      Dhaka: [
+        {
+          zone: "Uttara",
+          aliases: ["uttara", "uttora", "azampur", "diabari", "abdullahpur", "house building"],
+          areas: [
+            "Sector 1",
+            "Sector 3",
+            "Sector 4",
+            "Sector 5",
+            "Sector 6",
+            "Sector 7",
+            "Sector 8",
+            "Sector 9",
+            "Sector 10",
+            "Sector 11",
+            "Sector 12",
+            "Sector 13",
+            "Sector 14",
+            "Sector 15",
+            "Sector 18",
+            "Azampur",
+            "Diabari",
+            "Abdullahpur",
+            "Jashimuddin",
+            "Rajlokkhi",
+            "Uttarkhan",
+            "Dakshinkhan"
+          ]
+        },
+        {
+          zone: "Mirpur",
+          aliases: ["mirpur", "pallabi", "kazipara", "shewrapara", "rupnagar", "kafrul", "kalshi"],
+          areas: [
+            "Mirpur 1",
+            "Mirpur 2",
+            "Mirpur 6",
+            "Mirpur 7",
+            "Mirpur 10",
+            "Mirpur 11",
+            "Mirpur 12",
+            "Mirpur 13",
+            "Mirpur 14",
+            "DOHS Mirpur",
+            "Pallabi",
+            "Kazipara",
+            "Shewrapara",
+            "Rupnagar",
+            "Monipur",
+            "Pirerbagh",
+            "Kalshi",
+            "Paikpara"
+          ]
+        },
+        {
+          zone: "Dhanmondi",
+          aliases: ["dhanmondi", "dhanmandi", "shankar", "jigatola", "zigatola", "kalabagan", "kolabagan"],
+          areas: [
+            "Dhanmondi 27",
+            "Dhanmondi 32",
+            "Dhanmondi 15",
+            "Jigatola",
+            "Shankar",
+            "Kalabagan",
+            "Lake Circus",
+            "Satmasjid Road",
+            "Green Road",
+            "Sobhanbag"
+          ]
+        },
+        {
+          zone: "Mohammadpur",
+          aliases: ["mohammadpur", "lalmatia", "adabor", "bosila", "boshila", "tajmahal road", "shyamoli", "shamoly"],
+          areas: [
+            "Tajmahal Road",
+            "Lalmatia",
+            "Adabor",
+            "Shyamoli",
+            "Bosila",
+            "Asad Gate",
+            "Town Hall",
+            "Japan Garden City",
+            "Kaderabad Housing",
+            "PC Culture Housing"
+          ]
+        },
+        {
+          zone: "Gulshan",
+          aliases: ["gulshan", "niketan"],
+          areas: ["Gulshan 1", "Gulshan 2", "Niketan", "Police Plaza", "Gulshan Circle"]
+        },
+        {
+          zone: "Banani",
+          aliases: ["banani", "bonani"],
+          areas: ["Banani", "Banani DOHS", "Chairman Bari", "Kemal Ataturk"]
+        },
+        {
+          zone: "Baridhara",
+          aliases: ["baridhara", "nadda", "kalachandpur"],
+          areas: ["Baridhara Diplomatic", "Baridhara DOHS", "Baridhara J Block", "Nadda", "Kalachandpur"]
+        },
+        {
+          zone: "Bashundhara R/A",
+          aliases: ["bashundhara", "basundhara"],
+          areas: ["Block A", "Block B", "Block C", "Block D", "Block E", "Block F", "Block G", "Block H", "Block I", "Apollo Road"]
+        },
+        {
+          zone: "Badda & Aftabnagar",
+          aliases: ["badda", "aftabnagar", "merul", "satarkul"],
+          areas: ["Uttar Badda", "Madhya Badda", "Merul Badda", "Aftabnagar", "Satarkul", "Link Road"]
+        },
+        {
+          zone: "Rampura & Banasree",
+          aliases: ["rampura", "banasree", "bonosree", "bonoshree"],
+          areas: ["Rampura", "Banasree Block A-G", "South Banasree", "Ulon Road", "Mahanagar Project"]
+        },
+        {
+          zone: "Khilgaon & Malibagh",
+          aliases: ["khilgaon", "malibagh", "moghbazar", "mouchak", "shantinagar", "basabo", "bashabo", "shajahanpur"],
+          areas: ["Khilgaon Taltola", "Malibagh", "Mouchak", "Moghbazar", "Shantinagar", "Siddheswari", "Basabo", "Goran"]
+        },
+        {
+          zone: "Motijheel & Paltan",
+          aliases: ["motijheel", "paltan", "kakrail", "fakirapool", "kamalapur", "arambagh", "shahbag"],
+          areas: ["Motijheel", "Dilkusha", "Purana Paltan", "Naya Paltan", "Kakrail", "Fakirapool", "Kamalapur", "Shahbag"]
+        },
+        {
+          zone: "Tejgaon & Farmgate",
+          aliases: ["tejgaon", "farmgate", "karwan bazar", "kawran bazar", "mohakhali", "niketon", "monipuripara"],
+          areas: ["Farmgate", "Tejgaon", "Karwan Bazar", "Monipuripara", "Mohakhali", "Mohakhali DOHS", "Indira Road"]
+        },
+        {
+          zone: "Khilkhet & Nikunja",
+          aliases: ["khilkhet", "nikunja", "kuril", "airport"],
+          areas: ["Nikunja 1", "Nikunja 2", "Khilkhet", "Kuril", "Biswa Road"]
+        },
+        {
+          zone: "Cantonment & Kafrul",
+          aliases: ["cantonment", "kochukhet", "kochu khet", "ibrahimpur", "vasantek"],
+          areas: ["Dhaka Cantonment", "Kochukhet", "Ibrahimpur", "Kafrul", "Vasantek"]
+        },
+        {
+          zone: "Demra",
+          aliases: [
+            "demra",
+            "matuail",
+            "shamsul haque khan",
+            "shamsul haque khan school",
+            "shamsul haq khan",
+            "konapara",
+            "sarulia",
+            "staff quarter",
+            "bamoil",
+            "amulia",
+            "tushardhara",
+            "mriddha bari",
+            "mridhabari",
+            "dogair",
+            "demra bazar"
+          ],
+          areas: [
+            "Demra",
+            "Matuail",
+            "Konapara",
+            "Sarulia",
+            "Staff Quarter",
+            "Bamoil",
+            "Amulia",
+            "Tushardhara",
+            "Dogair"
+          ]
+        },
+        {
+          zone: "Jatrabari",
+          aliases: [
+            "jatrabari",
+            "shonir akhra",
+            "shanir akhra",
+            "sonir akhra",
+            "rayerbag",
+            "rayerbagh",
+            "dholaipar",
+            "sayedabad",
+            "saidabad",
+            "katherpool",
+            "kazla",
+            "kajla",
+            "jurain",
+            "postogola",
+            "golapbagh",
+            "dania",
+            "donia",
+            "shyampur"
+          ],
+          areas: [
+            "Jatrabari",
+            "Shonir Akhra",
+            "Rayerbag",
+            "Dholaipar",
+            "Sayedabad",
+            "Kazla",
+            "Jurain",
+            "Postogola",
+            "Dania",
+            "Shyampur"
+          ]
+        },
+        {
+          zone: "Wari & Old Dhaka",
+          aliases: [
+            "wari",
+            "old dhaka",
+            "puran dhaka",
+            "lalbagh",
+            "chawkbazar",
+            "chawk bazar",
+            "islampur",
+            "sadarghat",
+            "bangshal",
+            "bongshal",
+            "kotwali",
+            "gendaria",
+            "sutrapur",
+            "narinda",
+            "tikatuli",
+            "nawabpur",
+            "babubazar",
+            "mitford",
+            "hazaribagh",
+            "kamrangirchar"
+          ],
+          areas: [
+            "Wari",
+            "Lalbagh",
+            "Chawkbazar",
+            "Bangshal",
+            "Sadarghat",
+            "Islampur",
+            "Gendaria",
+            "Sutrapur",
+            "Narinda",
+            "Tikatuli",
+            "Hazaribagh",
+            "Kamrangirchar"
+          ]
+        },
+        {
+          zone: "New Market & Azimpur",
+          aliases: [
+            "new market",
+            "azimpur",
+            "elephant road",
+            "nilkhet",
+            "katabon",
+            "science lab",
+            "palashi",
+            "dhaka university",
+            "buet"
+          ],
+          areas: [
+            "Azimpur",
+            "New Market",
+            "Elephant Road",
+            "Nilkhet",
+            "Katabon",
+            "Science Lab",
+            "Palashi"
+          ]
+        },
+        {
+          zone: "Savar & Ashulia",
+          aliases: ["savar", "ashulia", "hemayetpur", "aminbazar", "epz", "zirabo", "jahangirnagar"],
+          areas: ["Savar Bazar", "Bank Town", "Hemayetpur", "Ashulia", "Zirabo", "DEPZ", "Aminbazar"]
+        },
+        {
+          zone: "Keraniganj",
+          aliases: ["keraniganj", "keranigonj", "arsi nagar", "jinzira", "hasnabad", "konda"],
+          areas: ["Keraniganj", "Arshi Nagar", "Jinzira", "Hasnabad"]
+        }
+      ],
+      Chattogram: [
+        {
+          zone: "Agrabad & Halishahar",
+          aliases: ["agrabad", "halishahar", "bandar", "patenga", "epz"],
+          areas: ["Agrabad", "Halishahar", "CEPZ", "Patenga", "Choumuhoni", "Barik Building"]
+        },
+        {
+          zone: "Nasirabad & GEC",
+          aliases: ["gec", "nasirabad", "khulshi", "2 no gate", "muradpur", "sholoshahar", "panchlaish"],
+          areas: ["GEC Circle", "Nasirabad", "Khulshi", "2 No Gate", "Muradpur", "Panchlaish", "O.R. Nizam Road"]
+        },
+        {
+          zone: "A.K. Khan & Pahartali",
+          aliases: ["a.k. khan", "ak khan", "a.k khan", "pahartali", "cornelhat", "colonelhat", "alankar", "bhatiari"],
+          areas: ["A.K. Khan", "Alankar", "Pahartali", "Colonelhat", "Bhatiari", "Faujdarhat"]
+        },
+        {
+          zone: "Kotwali & Chawkbazar",
+          aliases: ["kotwali", "chawkbazar", "chawk bazar", "anderkilla", "new market", "jamalkhan", "lalkhan", "dampara"],
+          areas: ["Chawkbazar", "Anderkilla", "Jamalkhan", "Lalkhan Bazar", "Kotwali", "Dampara"]
+        },
+        {
+          zone: "Oxygen & Bayezid",
+          aliases: ["oxygen", "bayezid", "baizid", "chandgaon", "bahaddarhat"],
+          areas: ["Oxygen", "Bayezid Bostami", "Bahaddarhat", "Chandgaon R/A", "Bakalia"]
+        }
+      ],
+      Gazipur: [
+        {
+          zone: "Tongi",
+          aliases: ["tongi", "cherag ali", "station road", "board bazar", "college gate"],
+          areas: ["Tongi", "College Gate", "Cherag Ali", "Board Bazar", "Ershad Nagar"]
+        },
+        {
+          zone: "Gazipur Sadar / Joydebpur",
+          aliases: ["joydebpur", "joydepur", "gazipur sadar", "chourasta", "chowrasta", "shib bari"],
+          areas: ["Joydebpur", "Gazipur Chowrasta", "Shib Bari", "Rajbari"]
+        },
+        {
+          zone: "Konabari & Kashimpur",
+          aliases: ["konabari", "kashimpur", "kaliakoir", "sreepur", "mawna"],
+          areas: ["Konabari", "Kashimpur", "Kaliakoir", "Mawna", "Sreepur"]
+        }
+      ],
+      Narayanganj: [
+        {
+          zone: "Chashara & Sadar",
+          aliases: ["chashara", "narayanganj sadar", "bandar", "kalir bazar"],
+          areas: ["Chashara", "Kalir Bazar", "Cultured Road", "Khanpur", "Bandar"]
+        },
+        {
+          zone: "Siddhirganj & Fatullah",
+          aliases: ["siddhirganj", "signboard", "sanarpar", "fatullah", "jalkuri"],
+          areas: ["Signboard", "Sanarpar", "Siddhirganj", "Fatullah", "Jalkuri"]
+        }
+      ],
+      Sylhet: [
+        {
+          zone: "Sylhet Sadar",
+          aliases: ["zindabazar", "amberkhana", "ambarkhana", "shahjalal upashahar", "upashahar", "subidbazar", "tilagor", "kumarpara"],
+          areas: ["Zindabazar", "Amberkhana", "Shahjalal Upashahar", "Subidbazar", "Kumarpara", "Tilagor", "Mirabazar"]
+        }
+      ],
+      Cumilla: [
+        {
+          zone: "Cumilla Sadar",
+          aliases: ["kandirpar", "chutura", "chutora", "tomson bridge", "shashongacha", "cumilla sadar", "comilla sadar", "kotbari"],
+          areas: ["Kandirpar", "Chutora", "Tomson Bridge", "Shashongacha", "Kotbari", "Ranir Bazar"]
+        }
+      ],
+      Rajshahi: [
+        {
+          zone: "Rajshahi Sadar",
+          aliases: ["shaheb bazar", "saheb bazar", "boalia", "motihar", "talaimari", "padma residential", "upashahar"],
+          areas: ["Shaheb Bazar", "Boalia", "Talaimari", "Motihar", "Rajshahi Upashahar", "Laxmipur"]
+        }
+      ],
+      Khulna: [
+        {
+          zone: "Khulna Sadar",
+          aliases: ["shib bari", "shibbari", "sonadanga", "khalishpur", "daulatpur", "gollamari", "nirala"],
+          areas: ["Shib Bari", "Sonadanga", "Khalishpur", "Daulatpur", "Gollamari", "Nirala"]
+        }
+      ],
+      Barishal: [
+        {
+          zone: "Barishal Sadar",
+          aliases: ["bazar road", "natullabad", "rupatali", "chawmatha", "bot tala", "battala", "sadar road"],
+          areas: ["Sadar Road", "Bazar Road", "Natullabad", "Rupatali", "Chawmatha", "Battala"]
+        }
+      ],
+      Rangpur: [
+        {
+          zone: "Rangpur Sadar",
+          aliases: ["jahaj company", "lalbag", "medical more", "dhap", "shatmatha"],
+          areas: ["Jahaj Company More", "Dhap", "Medical More", "Lalbag", "Shatmatha"]
+        }
+      ],
+      Mymensingh: [
+        {
+          zone: "Mymensingh Sadar",
+          aliases: ["ganginar par", "ganginarpar", "charpara", "maskanda", "town hall", "bau"],
+          areas: ["Ganginar Par", "Charpara", "Maskanda", "Town Hall", "Kewatkhali"]
+        }
+      ]
+    };
+    BD_LANDMARK_OVERRIDES = [
+      {
+        keywords: ["shamsul haque khan", "shamsul haq khan", "matuail"],
+        district: "Dhaka",
+        zone: "Demra",
+        area: "Matuail"
+      },
+      {
+        keywords: ["konapara", "demra bazar", "sarulia", "staff quarter", "bamoil", "amulia", "tushardhara"],
+        district: "Dhaka",
+        zone: "Demra",
+        area: "Demra"
+      },
+      {
+        keywords: ["shonir akhra", "shanir akhra", "sonir akhra"],
+        district: "Dhaka",
+        zone: "Jatrabari",
+        area: "Shonir Akhra"
+      },
+      {
+        keywords: ["rayerbag", "rayerbagh"],
+        district: "Dhaka",
+        zone: "Jatrabari",
+        area: "Rayerbag"
+      },
+      {
+        keywords: ["dholaipar"],
+        district: "Dhaka",
+        zone: "Jatrabari",
+        area: "Dholaipar"
+      }
+    ];
+  }
+});
 
 // server.ts
 import "dotenv/config";
@@ -1796,8 +2472,65 @@ import express from "express";
 import { z as z2 } from "zod";
 
 // server/pathaoRating.ts
+var PATHAO_STATS_CACHE_TTL_MS = 15 * 60 * 1e3;
+var PATHAO_STATS_CACHE_MAX = 1e3;
+var PATHAO_MIN_REQUEST_GAP_MS = 850;
 var pathaoPanelTokenCache = /* @__PURE__ */ new Map();
 var inFlightTokenRequests = /* @__PURE__ */ new Map();
+var pathaoStatsCache = /* @__PURE__ */ new Map();
+var inFlightPhoneStatsRequests = /* @__PURE__ */ new Map();
+var accountLookupQueues = /* @__PURE__ */ new Map();
+var accountLastRequestAt = /* @__PURE__ */ new Map();
+var accountCooldownUntil = /* @__PURE__ */ new Map();
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function getCachedPathaoStats(cacheKey) {
+  const entry = pathaoStatsCache.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    pathaoStatsCache.delete(cacheKey);
+    return null;
+  }
+  return { ...entry.stats, cached: true };
+}
+function setCachedPathaoStats(cacheKey, stats) {
+  if (!stats.available) return;
+  if (pathaoStatsCache.size >= PATHAO_STATS_CACHE_MAX) {
+    const oldestKey = pathaoStatsCache.keys().next().value;
+    if (oldestKey) pathaoStatsCache.delete(oldestKey);
+  }
+  pathaoStatsCache.set(cacheKey, {
+    stats: { ...stats },
+    expiresAt: Date.now() + PATHAO_STATS_CACHE_TTL_MS
+  });
+}
+async function enqueueAccountLookup(accountKey, task) {
+  const prev = accountLookupQueues.get(accountKey) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate);
+  accountLookupQueues.set(accountKey, chained);
+  await prev;
+  try {
+    const now = Date.now();
+    const cooldown = accountCooldownUntil.get(accountKey) || 0;
+    const lastReq = accountLastRequestAt.get(accountKey) || 0;
+    const earliestNext = Math.max(cooldown, lastReq + PATHAO_MIN_REQUEST_GAP_MS);
+    if (earliestNext > now) {
+      await sleep(earliestNext - now);
+    }
+    accountLastRequestAt.set(accountKey, Date.now());
+    return await task();
+  } finally {
+    release();
+    if (accountLookupQueues.get(accountKey) === chained) {
+      accountLookupQueues.delete(accountKey);
+    }
+  }
+}
 function toNumberOrNull(val) {
   if (val === null || val === void 0 || val === "") return null;
   const n = Number(val);
@@ -1889,7 +2622,7 @@ function parsePathaoUserSuccessPayload(rawJson) {
     ...note ? { note } : {}
   };
 }
-async function fetchWithTimeout(url, init, timeoutMs = 6e3) {
+async function fetchWithTimeout(url, init, timeoutMs = 7e3) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -1981,6 +2714,14 @@ async function getPathaoPanelToken(creds, preferredKind = "merchant_panel", forc
   inFlightTokenRequests.set(cacheKey, work);
   return work;
 }
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return null;
+  const asNum = Number(headerVal.trim());
+  if (Number.isFinite(asNum) && asNum > 0) {
+    return Math.min(12e3, Math.round(asNum * 1e3));
+  }
+  return null;
+}
 async function queryPathaoUserSuccess(phone11, accessToken) {
   const res = await fetchWithTimeout("https://merchant.pathao.com/api/v1/user/success", {
     method: "POST",
@@ -1993,8 +2734,9 @@ async function queryPathaoUserSuccess(phone11, accessToken) {
     },
     body: JSON.stringify({ phone: phone11 })
   });
+  const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
   const data = await res.json().catch(() => ({}));
-  return { ok: res.ok, status: res.status, data };
+  return { ok: res.ok, status: res.status, retryAfterMs, data };
 }
 async function lookupPathaoCustomerStats(phone11, creds) {
   if (!/^01[3-9]\d{8}$/.test(phone11)) {
@@ -2033,35 +2775,105 @@ async function lookupPathaoCustomerStats(phone11, creds) {
       error: "Pathao sandbox accounts do not provide live customer rating history. Switch to Production in Courier APIs."
     };
   }
-  const attempts = creds.clientId && creds.clientSecret ? ["merchant_panel", "hermes_oauth"] : ["merchant_panel"];
-  let lastError = "Unable to retrieve Pathao customer rating.";
-  for (const kind of attempts) {
-    try {
-      let auth = await getPathaoPanelToken(creds, kind, false);
-      let resp = await queryPathaoUserSuccess(phone11, auth.accessToken);
-      if (resp.status === 401 || resp.status === 400) {
-        auth = await getPathaoPanelToken(creds, kind, true);
-        resp = await queryPathaoUserSuccess(phone11, auth.accessToken);
-      }
-      if (resp.ok) {
-        return parsePathaoUserSuccessPayload(resp.data);
-      }
-      const msg = String(resp.data.message || `Pathao returned HTTP ${resp.status}`);
-      lastError = msg;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : lastError;
-    }
+  const accountKey = creds.username.trim().toLowerCase();
+  const statsCacheKey = `${accountKey}::${phone11}`;
+  const cached = getCachedPathaoStats(statsCacheKey);
+  if (cached) {
+    return cached;
   }
-  return {
-    available: false,
-    processed: 0,
-    delivered: 0,
-    returned: 0,
-    successRate: null,
-    customerRating: "",
-    riskLevel: "unknown",
-    error: lastError
-  };
+  const existingInFlight = inFlightPhoneStatsRequests.get(statsCacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+  const work = enqueueAccountLookup(accountKey, async () => {
+    const cachedAfterWait = getCachedPathaoStats(statsCacheKey);
+    if (cachedAfterWait) {
+      return cachedAfterWait;
+    }
+    const attempts = creds.clientId && creds.clientSecret ? ["merchant_panel", "hermes_oauth"] : ["merchant_panel"];
+    let lastError = "Unable to retrieve Pathao customer rating.";
+    let wasRateLimited = false;
+    for (const kind of attempts) {
+      try {
+        let auth = await getPathaoPanelToken(creds, kind, false);
+        let resp = await queryPathaoUserSuccess(phone11, auth.accessToken);
+        if (resp.status === 401 || resp.status === 400) {
+          auth = await getPathaoPanelToken(creds, kind, true);
+          resp = await queryPathaoUserSuccess(phone11, auth.accessToken);
+        }
+        let retryAttempt = 0;
+        while (resp.status === 429 && retryAttempt < 2) {
+          wasRateLimited = true;
+          const waitMs = Math.min(8e3, resp.retryAfterMs ?? 2500 * (retryAttempt + 1));
+          accountCooldownUntil.set(accountKey, Date.now() + waitMs);
+          await sleep(waitMs);
+          accountLastRequestAt.set(accountKey, Date.now());
+          resp = await queryPathaoUserSuccess(phone11, auth.accessToken);
+          retryAttempt += 1;
+        }
+        if (resp.ok) {
+          const parsed = parsePathaoUserSuccessPayload(resp.data);
+          setCachedPathaoStats(statsCacheKey, parsed);
+          return parsed;
+        }
+        if (resp.status === 429) {
+          wasRateLimited = true;
+          accountCooldownUntil.set(accountKey, Date.now() + 4500);
+          lastError = "Pathao rate limit reached (Too Many Requests). Please wait a few seconds and retry.";
+          break;
+        }
+        const msg = String(resp.data.message || `Pathao returned HTTP ${resp.status}`);
+        lastError = msg;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : lastError;
+      }
+    }
+    return {
+      available: false,
+      processed: 0,
+      delivered: 0,
+      returned: 0,
+      successRate: null,
+      customerRating: "",
+      riskLevel: "unknown",
+      error: lastError,
+      ...wasRateLimited ? { rateLimited: true } : {}
+    };
+  }).finally(() => {
+    if (inFlightPhoneStatsRequests.get(statsCacheKey) === work) {
+      inFlightPhoneStatsRequests.delete(statsCacheKey);
+    }
+  });
+  inFlightPhoneStatsRequests.set(statsCacheKey, work);
+  return work;
+}
+
+// src/lib/receiptSizing.ts
+var FONT_SCALE_MIN = 75;
+var FONT_SCALE_MAX = 185;
+var LOGO_SCALE_MIN = 60;
+var LOGO_SCALE_MAX = 180;
+function isValidFontSizeValue(val) {
+  const clean = String(val || "").trim().toLowerCase();
+  if (clean === "sm" || clean === "md" || clean === "lg" || clean === "xl") {
+    return true;
+  }
+  if (/^\d{2,3}$/.test(clean)) {
+    const num = Number(clean);
+    return num >= FONT_SCALE_MIN && num <= FONT_SCALE_MAX;
+  }
+  return false;
+}
+function isValidLogoSizeValue(val) {
+  const clean = String(val || "").trim().toLowerCase();
+  if (clean === "sm" || clean === "md" || clean === "lg" || clean === "xl") {
+    return true;
+  }
+  if (/^\d{2,3}$/.test(clean)) {
+    const num = Number(clean);
+    return num >= LOGO_SCALE_MIN && num <= LOGO_SCALE_MAX;
+  }
+  return false;
 }
 
 // src/db/ledger.ts
@@ -3778,8 +4590,8 @@ var receiptLineItemSchema = z.object({
   unitPrice: z.coerce.number().min(0).max(999999999),
   total: z.coerce.number().min(0).max(999999999)
 });
-var receiptTemplateSchema = z.object({
-  businessName: z.string().trim().min(1, "Business name is required.").max(140),
+var receiptTemplateBaseObject = z.object({
+  businessName: z.string().trim().max(140).default(""),
   businessTagline: z.string().trim().max(160).default(""),
   businessPhone: z.string().trim().max(40).default(""),
   businessAddress: z.string().trim().max(240).default(""),
@@ -3787,8 +4599,8 @@ var receiptTemplateSchema = z.object({
   logoType: z.enum(["monogram", "uploaded", "minimal_text"]),
   logoText: z.string().trim().max(8).default("BD"),
   logoDataUrl: z.string().max(8e4).default(""),
-  logoSize: z.enum(["sm", "md", "lg"]),
-  logoPosition: z.enum(["left", "center"]),
+  logoSize: z.string().trim().max(16).refine(isValidLogoSizeValue, "Choose a valid logo size preset or percentage (60\u2013180%)."),
+  logoPosition: z.enum(["left", "center", "right"]),
   textStyle: z.enum([
     "modern_sans",
     "classic_serif",
@@ -3797,7 +4609,7 @@ var receiptTemplateSchema = z.object({
     "compact_grotesk",
     "bangla_clean"
   ]),
-  fontSizeScale: z.enum(["sm", "md", "lg"]),
+  fontSizeScale: z.string().trim().max(16).refine(isValidFontSizeValue, "Choose a valid font scale preset or percentage (75\u2013185%)."),
   accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, "Choose a valid 6-digit hex accent color."),
   headerBgColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, "Choose a valid 6-digit hex header background color."),
   paperStyle: z.enum([
@@ -3807,11 +4619,27 @@ var receiptTemplateSchema = z.object({
     "thermal_58mm",
     "sticker_4x6",
     "sticker_3x2",
+    "sticker_2x3",
     "dark_luxury"
   ]),
   footerNote: z.string().trim().max(400).default("")
 });
-var customerReceiptSchema = receiptTemplateSchema.extend({
+function hasBrandNameOrLogo(data) {
+  const hasName = data.businessName.trim().length > 0;
+  const hasUploadedLogo = data.logoType === "uploaded" && data.logoDataUrl.trim().length > 0;
+  const hasMonogram = data.logoType === "monogram" && data.logoText.trim().length > 0;
+  return hasName || hasUploadedLogo || hasMonogram;
+}
+var receiptTemplateSchema = receiptTemplateBaseObject.superRefine((data, ctx) => {
+  if (!hasBrandNameOrLogo(data)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["businessName"],
+      message: "Business name is required unless a business logo is set."
+    });
+  }
+});
+var customerReceiptSchema = receiptTemplateBaseObject.extend({
   receiptNumber: z.string().trim().min(1, "Receipt number is required.").max(50).regex(/^[a-zA-Z0-9_-]+$/, "Receipt number can only contain letters, numbers, hyphens, and underscores."),
   issueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD date format."),
   issueTime: z.string().trim().max(30).default(""),
@@ -3851,6 +4679,14 @@ var customerReceiptSchema = receiptTemplateSchema.extend({
   recipientArea: z.string().trim().max(80).default(""),
   itemQuantity: z.coerce.number().int().min(1).max(99999).default(1),
   itemWeight: z.coerce.number().min(0.1).max(500).default(0.5)
+}).superRefine((data, ctx) => {
+  if (!hasBrandNameOrLogo(data)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["businessName"],
+      message: "Business name is required unless a business logo is set."
+    });
+  }
 });
 var userProfileSchema = z.object({
   displayName: z.string().trim().min(2, "Your name is required.").max(120, "Name must be 120 characters or fewer."),
@@ -6873,7 +7709,7 @@ function createApiRouter() {
     }
   });
   const templateSchema = z2.object({
-    businessName: z2.string().trim().min(1).max(140),
+    businessName: z2.string().trim().max(140).default(""),
     businessTagline: z2.string().trim().max(160).default(""),
     businessPhone: z2.string().trim().max(40).default(""),
     businessAddress: z2.string().trim().max(240).default(""),
@@ -6881,8 +7717,8 @@ function createApiRouter() {
     logoType: z2.enum(["monogram", "uploaded", "minimal_text"]),
     logoText: z2.string().trim().max(8).default("BD"),
     logoDataUrl: z2.string().max(9e4).default(""),
-    logoSize: z2.enum(["sm", "md", "lg"]),
-    logoPosition: z2.enum(["left", "center"]),
+    logoSize: z2.string().trim().max(16).refine(isValidLogoSizeValue),
+    logoPosition: z2.enum(["left", "center", "right"]),
     textStyle: z2.enum([
       "modern_sans",
       "classic_serif",
@@ -6891,7 +7727,7 @@ function createApiRouter() {
       "compact_grotesk",
       "bangla_clean"
     ]),
-    fontSizeScale: z2.enum(["sm", "md", "lg"]),
+    fontSizeScale: z2.string().trim().max(16).refine(isValidFontSizeValue),
     accentColor: z2.string().max(16),
     headerBgColor: z2.string().max(16),
     paperStyle: z2.enum([
@@ -6901,6 +7737,7 @@ function createApiRouter() {
       "thermal_58mm",
       "sticker_4x6",
       "sticker_3x2",
+      "sticker_2x3",
       "dark_luxury"
     ]),
     footerNote: z2.string().trim().max(400).default("")
@@ -6916,10 +7753,16 @@ function createApiRouter() {
       const v = parsed.data;
       const hexOr = (val, fallback) => /^#[0-9a-fA-F]{6}$/.test(val) ? val : fallback;
       const now = /* @__PURE__ */ new Date();
+      const hasLogo = v.logoType === "uploaded" && Boolean(v.logoDataUrl.trim()) || v.logoType === "monogram" && Boolean(v.logoText.trim());
+      const cleanBizName = v.businessName.trim().slice(0, 140);
+      if (!cleanBizName && !hasLogo) {
+        res.status(400).json({ error: "Business name is required unless a business logo is set." });
+        return;
+      }
       const receiptTemplate = await saveReceiptTemplateInDb({
         id: authed.uid,
         userId: authed.uid,
-        businessName: v.businessName.trim().slice(0, 140) || "My BD Business",
+        businessName: cleanBizName,
         businessTagline: v.businessTagline.trim().slice(0, 160),
         businessPhone: v.businessPhone.trim().slice(0, 40),
         businessAddress: v.businessAddress.trim().slice(0, 240),
@@ -7025,6 +7868,12 @@ function createApiRouter() {
       const cleanMemoTitle = values.memoTitle.trim().slice(0, 60) || "Invoice";
       const cleanCustomerName = values.customerName.trim().slice(0, 140);
       const grandTotal = clampMoney(values.grandTotal);
+      const hasLogo = values.logoType === "uploaded" && Boolean(values.logoDataUrl.trim()) || values.logoType === "monogram" && Boolean(values.logoText.trim());
+      const cleanBizName = values.businessName.trim().slice(0, 140);
+      if (!cleanBizName && !hasLogo) {
+        res.status(400).json({ error: "Business name is required unless a business logo is set." });
+        return;
+      }
       const nextReceipts = await upsertCustomerReceiptInDb(
         {
           id: receiptId,
@@ -7037,7 +7886,7 @@ function createApiRouter() {
           memoTitle: cleanMemoTitle,
           status: values.status,
           paymentMethod: values.paymentMethod,
-          businessName: values.businessName.trim().slice(0, 140) || "My BD Business",
+          businessName: cleanBizName,
           businessTagline: values.businessTagline.trim().slice(0, 160),
           businessPhone: values.businessPhone.trim().slice(0, 40),
           businessAddress: values.businessAddress.trim().slice(0, 240),
@@ -7900,20 +8749,227 @@ function getCourierBaseUrlForProvider(provider, environment) {
   }
   return "";
 }
-async function resolvePathaoCityIdByDistrict(cfg, districtName) {
-  if (!districtName.trim()) return null;
+var PATHAO_DIRECTORY_TTL_MS = 12 * 60 * 60 * 1e3;
+var pathaoCitiesCache = /* @__PURE__ */ new Map();
+var pathaoZonesCache = /* @__PURE__ */ new Map();
+var pathaoAreasCache = /* @__PURE__ */ new Map();
+function normalizeLocationToken(val) {
+  return String(val || "").toLowerCase().replace(/[&/.,\-_()]+/g, " ").replace(/\s+/g, " ").trim();
+}
+function escapeRegExpLocation(val) {
+  return val.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function containsLocationPhrase(normalizedHaystack, normalizedNeedle) {
+  if (!normalizedNeedle || normalizedNeedle.length < 2) return false;
+  const escaped = escapeRegExpLocation(normalizedNeedle);
+  return new RegExp(`(?:^|\\s)${escaped}(?:$|\\s)`, "i").test(normalizedHaystack);
+}
+async function getCachedPathaoCities(cfg) {
+  if (!cfg.configured) return [];
+  const cacheKey = cfg.baseUrl;
+  const cached = pathaoCitiesCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.data;
+  }
   try {
     const res = await pathaoFetch(cfg, "/aladdin/api/v1/city-list", { method: "GET" });
-    if (!res.ok) return null;
-    const list = res.data.data?.data || [];
-    const target = districtName.trim().toLowerCase();
-    const match = list.find(
-      (c) => String(c.city_name || "").trim().toLowerCase() === target || String(c.city_name || "").trim().toLowerCase().includes(target) || target.includes(String(c.city_name || "").trim().toLowerCase())
-    );
-    return match?.city_id ? Number(match.city_id) : null;
+    if (!res.ok) return cached?.data || [];
+    const rawList = res.data.data?.data || [];
+    const list = rawList.map((item) => {
+      const rec = item;
+      return {
+        city_id: Number(rec.city_id || 0),
+        city_name: String(rec.city_name || "").trim()
+      };
+    }).filter((c) => c.city_id > 0 && Boolean(c.city_name));
+    if (list.length > 0) {
+      pathaoCitiesCache.set(cacheKey, {
+        expiresAt: Date.now() + PATHAO_DIRECTORY_TTL_MS,
+        data: list
+      });
+    }
+    return list;
   } catch {
-    return null;
+    return cached?.data || [];
   }
+}
+async function getCachedPathaoZones(cfg, cityId) {
+  if (!cfg.configured || !Number.isFinite(cityId) || cityId <= 0) return [];
+  const cacheKey = `${cfg.baseUrl}::${cityId}`;
+  const cached = pathaoZonesCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.data;
+  }
+  try {
+    const res = await pathaoFetch(cfg, `/aladdin/api/v1/cities/${cityId}/zone-list`, {
+      method: "GET"
+    });
+    if (!res.ok) return cached?.data || [];
+    const rawList = res.data.data?.data || [];
+    const list = rawList.map((item) => {
+      const rec = item;
+      return {
+        zone_id: Number(rec.zone_id || 0),
+        zone_name: String(rec.zone_name || "").trim()
+      };
+    }).filter((z3) => z3.zone_id > 0 && Boolean(z3.zone_name));
+    if (list.length > 0) {
+      pathaoZonesCache.set(cacheKey, {
+        expiresAt: Date.now() + PATHAO_DIRECTORY_TTL_MS,
+        data: list
+      });
+    }
+    return list;
+  } catch {
+    return cached?.data || [];
+  }
+}
+async function getCachedPathaoAreas(cfg, zoneId) {
+  if (!cfg.configured || !Number.isFinite(zoneId) || zoneId <= 0) return [];
+  const cacheKey = `${cfg.baseUrl}::${zoneId}`;
+  const cached = pathaoAreasCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.data;
+  }
+  try {
+    const res = await pathaoFetch(cfg, `/aladdin/api/v1/zones/${zoneId}/area-list`, {
+      method: "GET"
+    });
+    if (!res.ok) return cached?.data || [];
+    const rawList = res.data.data?.data || [];
+    const list = rawList.map((item) => {
+      const rec = item;
+      return {
+        area_id: Number(rec.area_id || 0),
+        area_name: String(rec.area_name || "").trim()
+      };
+    }).filter((a) => a.area_id > 0 && Boolean(a.area_name));
+    if (list.length > 0) {
+      pathaoAreasCache.set(cacheKey, {
+        expiresAt: Date.now() + PATHAO_DIRECTORY_TTL_MS,
+        data: list
+      });
+    }
+    return list;
+  } catch {
+    return cached?.data || [];
+  }
+}
+var PATHAO_CITY_SPELLING_MAP = {
+  chattogram: ["chattogram", "chittagong", "ctg"],
+  cumilla: ["cumilla", "comilla"],
+  bogura: ["bogura", "bogra"],
+  jashore: ["jashore", "jessore"],
+  barishal: ["barishal", "barisal"],
+  chapainawabganj: ["chapainawabganj", "chapai nawabganj", "nawabganj"],
+  coxsbazar: ["cox's bazar", "coxs bazar", "coxsbazar"]
+};
+function findBestPathaoCity(cities, districtOrText) {
+  const norm = normalizeLocationToken(districtOrText);
+  if (!norm || cities.length === 0) return null;
+  const aliases = [norm];
+  for (const [canon, alts] of Object.entries(PATHAO_CITY_SPELLING_MAP)) {
+    if (alts.some((a) => normalizeLocationToken(a) === norm) || canon === norm) {
+      for (const a of alts) aliases.push(normalizeLocationToken(a));
+    }
+  }
+  for (const alias of aliases) {
+    const exact = cities.find((c) => normalizeLocationToken(c.city_name) === alias);
+    if (exact) return exact;
+  }
+  for (const alias of aliases) {
+    const partial = cities.find((c) => {
+      const cn = normalizeLocationToken(c.city_name);
+      return cn.includes(alias) || alias.includes(cn);
+    });
+    if (partial) return partial;
+  }
+  return null;
+}
+function findBestPathaoZone(zones, rawAddress, hintZone, hintArea) {
+  if (zones.length === 0) return null;
+  const normAddr = normalizeLocationToken(rawAddress);
+  const normHintZone = normalizeLocationToken(hintZone || "");
+  const normHintArea = normalizeLocationToken(hintArea || "");
+  let best = null;
+  let bestScore = 0;
+  for (const z3 of zones) {
+    const zn = normalizeLocationToken(z3.zone_name);
+    if (!zn) continue;
+    let score = 0;
+    if (containsLocationPhrase(normAddr, zn)) {
+      score = Math.max(score, 300 + zn.length);
+    }
+    const parts = zn.split(" ").filter((w) => w.length >= 3 && !["zone", "sadar", "upazila", "thana", "city", "and", "road", "sector"].includes(w));
+    if (parts.length > 0 && parts.every((p) => containsLocationPhrase(normAddr, p))) {
+      score = Math.max(score, 260 + zn.length);
+    } else {
+      for (const part of parts) {
+        if (containsLocationPhrase(normAddr, part)) {
+          score = Math.max(score, 170 + part.length);
+        }
+      }
+    }
+    if (normHintZone) {
+      if (zn === normHintZone) {
+        score = Math.max(score, 280 + zn.length);
+      } else {
+        const hintParts = normHintZone.split(" ").filter((w) => w.length >= 3);
+        for (const hp of hintParts) {
+          if (containsLocationPhrase(zn, hp) || zn === hp) {
+            score = Math.max(score, 220 + hp.length);
+          }
+        }
+      }
+    }
+    if (normHintArea && (zn === normHintArea || containsLocationPhrase(zn, normHintArea))) {
+      score = Math.max(score, 230 + normHintArea.length);
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = z3;
+    }
+  }
+  return bestScore > 0 ? best : null;
+}
+function findBestPathaoArea(areas, rawAddress, hintArea) {
+  if (areas.length === 0) return null;
+  const normAddr = normalizeLocationToken(rawAddress);
+  const normHintArea = normalizeLocationToken(hintArea || "");
+  let best = null;
+  let bestScore = 0;
+  for (const a of areas) {
+    const an = normalizeLocationToken(a.area_name);
+    if (!an) continue;
+    let score = 0;
+    if (containsLocationPhrase(normAddr, an)) {
+      score = Math.max(score, 300 + an.length);
+    }
+    if (normHintArea) {
+      if (an === normHintArea) {
+        score = Math.max(score, 280 + an.length);
+      } else if (an.includes(normHintArea) || normHintArea.includes(an)) {
+        score = Math.max(score, 200 + Math.min(an.length, normHintArea.length));
+      }
+    }
+    const words = an.split(" ").filter((w) => w.length >= 4 && !["road", "lane", "block", "sector", "house", "school", "college", "bazar"].includes(w));
+    for (const w of words) {
+      if (containsLocationPhrase(normAddr, w)) {
+        score = Math.max(score, 120 + w.length);
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = a;
+    }
+  }
+  return bestScore > 0 ? best : null;
+}
+async function resolvePathaoCityIdByDistrict(cfg, districtName) {
+  if (!districtName.trim()) return null;
+  const list = await getCachedPathaoCities(cfg);
+  const match = findBestPathaoCity(list, districtName);
+  return match?.city_id || null;
 }
 function normalizeIncomingWebsitePayload(raw) {
   if (raw.customerName && raw.phone && Array.isArray(raw.items)) {
@@ -8667,13 +9723,8 @@ async function startServer() {
       res.json({ cities: [] });
       return;
     }
-    try {
-      const result = await pathaoFetch(cfg, "/aladdin/api/v1/city-list", { method: "GET" });
-      const cities = result.data.data?.data || [];
-      res.json({ cities });
-    } catch {
-      res.json({ cities: [] });
-    }
+    const cities = await getCachedPathaoCities(cfg);
+    res.json({ cities });
   });
   app.get("/api/pathao/cities/:cityId/zones", requireAuth, async (req, res) => {
     const cfg = await resolvePathaoConfig(req);
@@ -8682,15 +9733,8 @@ async function startServer() {
       res.json({ zones: [] });
       return;
     }
-    try {
-      const result = await pathaoFetch(cfg, `/aladdin/api/v1/cities/${cityId}/zone-list`, {
-        method: "GET"
-      });
-      const zones = result.data.data?.data || [];
-      res.json({ zones });
-    } catch {
-      res.json({ zones: [] });
-    }
+    const zones = await getCachedPathaoZones(cfg, cityId);
+    res.json({ zones });
   });
   app.get("/api/pathao/zones/:zoneId/areas", requireAuth, async (req, res) => {
     const cfg = await resolvePathaoConfig(req);
@@ -8699,15 +9743,142 @@ async function startServer() {
       res.json({ areas: [] });
       return;
     }
-    try {
-      const result = await pathaoFetch(cfg, `/aladdin/api/v1/zones/${zoneId}/area-list`, {
-        method: "GET"
+    const areas = await getCachedPathaoAreas(cfg, zoneId);
+    res.json({ areas });
+  });
+  app.post("/api/pathao/parse-address", requireAuth, async (req, res) => {
+    const body = req.body || {};
+    const rawAddress = String(body.address || "").trim();
+    const requestedIntegrationId = String(body.integrationId || "").trim() || void 0;
+    if (rawAddress.length < 3) {
+      res.json({
+        district: null,
+        zone: null,
+        area: null,
+        cityId: 0,
+        zoneId: 0,
+        areaId: 0,
+        matched: false,
+        source: "local"
       });
-      const areas = result.data.data?.data || [];
-      res.json({ areas });
-    } catch {
-      res.json({ areas: [] });
+      return;
     }
+    const { parseBdAddressDetails: parseBdAddressDetails2, BD_DISTRICT_ALIASES: BD_DISTRICT_ALIASES2 } = await Promise.resolve().then(() => (init_bdLocations(), bdLocations_exports));
+    const localParsed = parseBdAddressDetails2(rawAddress);
+    let district = localParsed.district;
+    let zone = localParsed.zone;
+    let area = localParsed.area;
+    let cityId = 0;
+    let zoneId = 0;
+    let areaId = 0;
+    let source = "local";
+    const cfg = await resolvePathaoConfig(req, requestedIntegrationId);
+    if (cfg.configured) {
+      try {
+        const result = await pathaoFetch(cfg, "/aladdin/api/v1/address-parser", {
+          method: "POST",
+          body: JSON.stringify({ address: rawAddress })
+        });
+        if (result.ok) {
+          const rawRoot = result.data?.data || result.data || {};
+          const payload = rawRoot.address || rawRoot;
+          const pCityId = Number(payload.city_id || payload.district_id || 0);
+          const pZoneId = Number(payload.zone_id || 0);
+          const pAreaId = Number(payload.area_id || 0);
+          const pCityName = String(
+            payload.city_name || payload.district_name || payload.city || ""
+          ).trim();
+          const pZoneName = String(payload.zone_name || payload.zone || "").trim();
+          const pAreaName = String(payload.area_name || payload.area || "").trim();
+          if (pCityId > 0) {
+            cityId = pCityId;
+            source = "pathao";
+          }
+          if (pZoneId > 0) {
+            zoneId = pZoneId;
+            source = "pathao";
+          }
+          if (pAreaId > 0) {
+            areaId = pAreaId;
+            source = "pathao";
+          }
+          if (pCityName) {
+            district = BD_DISTRICT_ALIASES2[pCityName.toLowerCase()] || pCityName;
+            source = "pathao";
+          }
+          if (pZoneName) {
+            zone = pZoneName;
+            source = "pathao";
+          }
+          if (pAreaName) {
+            area = pAreaName;
+            source = "pathao";
+          }
+        }
+      } catch {
+      }
+      try {
+        const cities = await getCachedPathaoCities(cfg);
+        if (cities.length > 0) {
+          let matchedCity = cityId > 0 ? cities.find((c) => c.city_id === cityId) || null : null;
+          if (!matchedCity && (district || localParsed.district)) {
+            matchedCity = findBestPathaoCity(cities, String(district || localParsed.district));
+          }
+          if (!matchedCity) {
+            const normAddr = normalizeLocationToken(rawAddress);
+            matchedCity = cities.find((c) => containsLocationPhrase(normAddr, normalizeLocationToken(c.city_name))) || null;
+          }
+          if (matchedCity) {
+            cityId = matchedCity.city_id;
+            district = BD_DISTRICT_ALIASES2[matchedCity.city_name.toLowerCase()] || matchedCity.city_name;
+            source = "pathao";
+            const zones = await getCachedPathaoZones(cfg, matchedCity.city_id);
+            if (zones.length > 0) {
+              let matchedZone = zoneId > 0 ? zones.find((z3) => z3.zone_id === zoneId) || null : null;
+              if (!matchedZone) {
+                matchedZone = findBestPathaoZone(
+                  zones,
+                  rawAddress,
+                  zone || localParsed.zone,
+                  area || localParsed.area
+                );
+              }
+              if (matchedZone) {
+                zoneId = matchedZone.zone_id;
+                zone = matchedZone.zone_name;
+                source = "pathao";
+                const areas = await getCachedPathaoAreas(cfg, matchedZone.zone_id);
+                if (areas.length > 0) {
+                  let matchedArea = areaId > 0 ? areas.find((a) => a.area_id === areaId) || null : null;
+                  if (!matchedArea) {
+                    matchedArea = findBestPathaoArea(
+                      areas,
+                      rawAddress,
+                      area || localParsed.area
+                    );
+                  }
+                  if (matchedArea) {
+                    areaId = matchedArea.area_id;
+                    area = matchedArea.area_name;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch {
+      }
+    }
+    res.json({
+      district,
+      zone,
+      area,
+      cityId,
+      zoneId,
+      areaId,
+      matched: Boolean(district || zone || area || cityId || zoneId || areaId),
+      source
+    });
   });
   app.post("/api/pathao/orders", enforceCsrfHeader, requireAuth, async (req, res) => {
     const cfg = await resolvePathaoConfig(req);

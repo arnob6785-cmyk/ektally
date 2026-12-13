@@ -12,6 +12,7 @@ import {
   BUSINESS_EXPENSE_CATEGORIES,
   convertToBdt,
   EXPENSE_CATEGORY_LABELS,
+  getCustomerEffectiveDeliveryCost,
   getCustomerOrderItems,
   getCustomerOrderTotals,
   getCustomerPaidProductRevenue,
@@ -239,22 +240,22 @@ export function calculateBusinessSimulation(
   let activeDeliveryFees = 0;
 
   for (const c of approvedCustomers) {
-    const totals = getCustomerOrderTotals(c);
+    const effectiveDeliveryCost = getCustomerEffectiveDeliveryCost(c);
     const normStatus = normalizeCustomerOrderStatus(c.orderStatus);
     const paidNet = getCustomerPaidProductRevenue(c);
 
     if (normStatus === 'unpaid_return' || normStatus === 'no_call') {
-      returnDeliveryLoss += totals.deliveryCharge;
-      productRevenueNet += paidNet; // paidNet is -totals.deliveryCharge
+      returnDeliveryLoss += effectiveDeliveryCost;
+      productRevenueNet += paidNet; // paidNet is -effectiveDeliveryCost
     } else if (normStatus === 'paid_return') {
       const loss = Math.max(0, round2(-paidNet));
       returnDeliveryLoss += loss;
-      productRevenueNet += paidNet; // -loss when delivery fee still has due, or 0
+      productRevenueNet += paidNet; // -loss when delivery fee exceeds paid amount, or surplus
     } else if (!isCustomerReturnedStatus(normStatus)) {
       const safePaidNet = Math.max(0, paidNet);
       productRevenueNet += safePaidNet;
-      if (totals.deliveryCharge > 0) {
-        activeDeliveryFees += totals.deliveryCharge;
+      if (effectiveDeliveryCost > 0) {
+        activeDeliveryFees += effectiveDeliveryCost;
       }
     }
   }
@@ -646,7 +647,8 @@ export function calculateSingleItemLedgerSimulation(
     unitsOrdered += matchedQty;
     const normStatus = normalizeCustomerOrderStatus(c.orderStatus);
     const payment = resolveCustomerPayment(c);
-    const allocatedDelivery = round2(totals.deliveryCharge * shareRatio);
+    const effectiveDeliveryCost = getCustomerEffectiveDeliveryCost(c);
+    const allocatedDelivery = round2(effectiveDeliveryCost * shareRatio);
     const paidNet = getCustomerPaidProductRevenue(c);
     const variantSummary = matchedItems
       .map((it) => [it.productColor, it.productSize].filter(Boolean).join(' / '))

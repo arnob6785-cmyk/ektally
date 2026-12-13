@@ -18,6 +18,17 @@ import {
   resolveCustomerPayment,
 } from './utils';
 import { parsePathaoUserSuccessPayload } from '../../server/pathaoRating';
+import { CODE128_PATTERNS, encodeCode128Bars } from './barcode';
+import { parseBdAddressDetails } from './bdLocations';
+import {
+  isValidFontSizeValue,
+  isValidLogoSizeValue,
+  resolveFontScaleFactor,
+  resolveFontScalePercent,
+  resolveLogoScaleFactor,
+  resolveLogoScalePercent,
+} from './receiptSizing';
+import { customerReceiptSchema, receiptTemplateSchema } from './validators/schemas';
 
 function makeCustomer(overrides: Partial<Customer>): Customer {
   return {
@@ -592,4 +603,179 @@ test('parsePathaoUserSuccessPayload handles excellent, high-return new_customer,
   assert.equal(brandNew.successRate, null);
   assert.equal(brandNew.customerRating, 'New Customer');
   assert.equal(brandNew.riskLevel, 'new');
+});
+
+test('CODE128_PATTERNS follow ISO/IEC 15417 module width invariants and encodeCode128Bars produces valid Start/Checksum/Stop', () => {
+  assert.equal(CODE128_PATTERNS.length, 107);
+  for (let i = 0; i <= 105; i++) {
+    const digits = Array.from(CODE128_PATTERNS[i]).map(Number);
+    assert.equal(digits.length, 6);
+    const sum = digits.reduce((a, b) => a + b, 0);
+    assert.equal(sum, 11, `Pattern ${i} must sum to 11 modules`);
+    const barSum = digits[0] + digits[2] + digits[4];
+    assert.equal(barSum % 2, 0, `Pattern ${i} bars must sum to an even number`);
+  }
+  const stopDigits = Array.from(CODE128_PATTERNS[106]).map(Number);
+  assert.equal(stopDigits.reduce((a, b) => a + b, 0), 13);
+
+  const numericPairBarcode = encodeCode128Bars('DD1122334455', 10);
+  assert.equal(numericPairBarcode.text, 'DD1122334455');
+  assert.equal(numericPairBarcode.values[0], 104); // Start B
+  assert.equal(numericPairBarcode.values[1], 36); // 'D'
+  assert.equal(numericPairBarcode.values[2], 36); // 'D'
+  assert.equal(numericPairBarcode.values[3], 99); // Code C switch
+  assert.equal(numericPairBarcode.values[4], 11);
+  assert.equal(numericPairBarcode.values[8], 55);
+  assert.equal(numericPairBarcode.values.at(-1), 106); // Stop
+
+  let weighted = numericPairBarcode.values[0];
+  for (let i = 1; i < numericPairBarcode.values.length - 2; i++) {
+    weighted += i * numericPairBarcode.values[i];
+  }
+  assert.equal(numericPairBarcode.checksum, weighted % 103);
+  assert.equal(numericPairBarcode.values.at(-2), numericPairBarcode.checksum);
+
+  // Verify quiet zones + exact bar geometry
+  assert.equal(numericPairBarcode.rects[0].x, 10);
+  const symbolModules = (numericPairBarcode.values.length - 1) * 11 + 13;
+  assert.equal(numericPairBarcode.totalWidth, symbolModules + 20);
+
+  const alphanumericOrder = encodeCode128Bars('ORD-1024', 8);
+  assert.equal(alphanumericOrder.values[0], 104);
+  assert.equal(alphanumericOrder.values.at(-1), 106);
+  assert.ok(alphanumericOrder.rects.length > 10);
+});
+
+test('parseBdAddressDetails auto-detects District, Zone, and Area from realistic BD delivery addresses', () => {
+  const uttara = parseBdAddressDetails('House 12, Road 4, Sec 6, Uttara, Dhaka');
+  assert.equal(uttara.matched, true);
+  assert.equal(uttara.district, 'Dhaka');
+  assert.equal(uttara.zone, 'Uttara');
+  assert.equal(uttara.area, 'Sector 6');
+
+  const ctg = parseBdAddressDetails('Green tower, opposite A.K. Khan, Chittagong');
+  assert.equal(ctg.matched, true);
+  assert.equal(ctg.district, 'Chattogram');
+  assert.equal(ctg.zone, 'A.K. Khan & Pahartali');
+  assert.equal(ctg.area, 'A.K. Khan');
+
+  const mirpur = parseBdAddressDetails('Mirpur 10, Dhaka');
+  assert.equal(mirpur.matched, true);
+  assert.equal(mirpur.district, 'Dhaka');
+  assert.equal(mirpur.zone, 'Mirpur');
+  assert.equal(mirpur.area, 'Mirpur 10');
+
+  const gazipur = parseBdAddressDetails('Gazipur, joydebpur road');
+  assert.equal(gazipur.matched, true);
+  assert.equal(gazipur.district, 'Gazipur');
+  assert.equal(gazipur.zone, 'Gazipur Sadar / Joydebpur');
+
+  const cumilla = parseBdAddressDetails('cumilla chutora eid gha');
+  assert.equal(cumilla.matched, true);
+  assert.equal(cumilla.district, 'Cumilla');
+  assert.equal(cumilla.zone, 'Cumilla Sadar');
+  assert.equal(cumilla.area, 'Chutora');
+
+  const shamsulHaque = parseBdAddressDetails('House No: 42, Shamsul Haque Khan School and College road');
+  assert.equal(shamsulHaque.matched, true);
+  assert.equal(shamsulHaque.district, 'Dhaka');
+  assert.equal(shamsulHaque.zone, 'Demra');
+  assert.equal(shamsulHaque.area, 'Matuail');
+
+  const shonirAkhra = parseBdAddressDetails('Shonir Akhra, Jatrabari, Dhaka');
+  assert.equal(shonirAkhra.matched, true);
+  assert.equal(shonirAkhra.district, 'Dhaka');
+  assert.equal(shonirAkhra.zone, 'Jatrabari');
+  assert.equal(shonirAkhra.area, 'Shonir Akhra');
+
+  const azimpur = parseBdAddressDetails('Azimpur, Dhaka');
+  assert.equal(azimpur.matched, true);
+  assert.equal(azimpur.district, 'Dhaka');
+  assert.equal(azimpur.zone, 'New Market & Azimpur');
+  assert.equal(azimpur.area, 'Azimpur');
+});
+
+test('receiptSizing resolves legacy presets and custom manual percentage scales cleanly', () => {
+  assert.equal(resolveFontScalePercent('sm'), 90);
+  assert.equal(resolveFontScalePercent('md'), 100);
+  assert.equal(resolveFontScalePercent('lg'), 120);
+  assert.equal(resolveFontScalePercent('xl'), 140);
+  assert.equal(resolveFontScalePercent('155'), 155);
+  assert.equal(resolveFontScaleFactor('150'), 1.5);
+  assert.equal(isValidFontSizeValue('165'), true);
+  assert.equal(isValidFontSizeValue('300'), false);
+
+  assert.equal(resolveLogoScalePercent('sm'), 75);
+  assert.equal(resolveLogoScalePercent('md'), 100);
+  assert.equal(resolveLogoScalePercent('lg'), 135);
+  assert.equal(resolveLogoScalePercent('xl'), 165);
+  assert.equal(resolveLogoScalePercent('145'), 145);
+  assert.equal(resolveLogoScaleFactor('150'), 1.5);
+  assert.equal(isValidLogoSizeValue('120'), true);
+  assert.equal(isValidLogoSizeValue('10'), false);
+});
+
+test('receiptTemplateSchema and customerReceiptSchema allow empty businessName when a logo is set', () => {
+  const baseTemplate = {
+    businessName: '',
+    businessTagline: '',
+    businessPhone: '',
+    businessAddress: '',
+    memoTitle: 'Money Receipt',
+    logoType: 'uploaded' as const,
+    logoText: 'BD',
+    logoDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    logoSize: '145',
+    logoPosition: 'left' as const,
+    textStyle: 'modern_sans' as const,
+    fontSizeScale: '165',
+    accentColor: '#991b1b',
+    headerBgColor: '#991b1b',
+    paperStyle: 'sticker_2x3' as const,
+    footerNote: '',
+  };
+
+  assert.equal(receiptTemplateSchema.safeParse(baseTemplate).success, true);
+
+  const validReceipt = customerReceiptSchema.safeParse({
+    ...baseTemplate,
+    receiptNumber: 'INV-BD-20261213-4806',
+    issueDate: '2026-12-13',
+    issueTime: '18:00',
+    status: 'cod',
+    paymentMethod: 'Cash on Delivery',
+    customerName: 'Mosrur Chowdhury',
+    customerPhone: '01403888637',
+    customerEmail: '',
+    customerAddress: 'Matuail, Demra, Dhaka',
+    customerDistrict: 'Dhaka',
+    deliveryZone: 'inside_dhaka',
+    courierName: 'Pathao',
+    items: [{ name: 'Gulabo Farsi Set', sku: '', qty: 1, unitPrice: 1250, total: 1250 }],
+    currency: 'BDT',
+    subtotal: 1250,
+    deliveryCharge: 80,
+    discountAmount: 0,
+    vatPercent: 0,
+    vatAmount: 0,
+    grandTotal: 1330,
+    paidAmount: 0,
+    dueAmount: 1330,
+    isCourierSticker: true,
+    pathaoConsignmentId: 'DZ1222334455',
+    pathaoOrderId: 'INV-BD-20261213-4806',
+    recipientZone: 'Demra',
+    recipientArea: 'Matuail',
+    itemQuantity: 1,
+    itemWeight: 0.5,
+  });
+  assert.equal(validReceipt.success, true);
+
+  const missingBoth = receiptTemplateSchema.safeParse({
+    ...baseTemplate,
+    businessName: '',
+    logoType: 'minimal_text',
+    logoDataUrl: '',
+  });
+  assert.equal(missingBoth.success, false);
 });

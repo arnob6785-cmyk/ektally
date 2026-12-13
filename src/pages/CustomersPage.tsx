@@ -665,75 +665,109 @@ export const CustomersPage: React.FC = () => {
     }
   };
 
-  const handleCheckSelectedCustomersSafety = async () => {
-    if (!user || selectedCustomers.length === 0) return;
-    const targets = [...selectedCustomers];
+  const handleCheckSelectedCustomersSafety = async (onlyIndices?: number[]) => {
+    if (!user) return;
+    const isRetryRun = Array.isArray(onlyIndices) && onlyIndices.length > 0;
+    const targets = isRetryRun
+      ? (batchSafetyModal?.results.map((r) => r.customer) ?? [...selectedCustomers])
+      : [...selectedCustomers];
+    if (targets.length === 0) return;
+
+    const indicesToRun = isRetryRun
+      ? onlyIndices.filter((i) => i >= 0 && i < targets.length)
+      : targets.map((_, idx) => idx);
+    if (indicesToRun.length === 0) return;
+
     const runId = batchSafetyRunIdRef.current + 1;
     batchSafetyRunIdRef.current = runId;
 
-    setBatchSafetyModal({
-      loading: true,
-      total: targets.length,
-      completed: 0,
-      filter: 'all',
-      results: targets.map((customer) => ({
-        customer,
-        check: null,
-        error: null,
-      })),
-    });
-
-    const phonePromises = new Map<string, Promise<PhoneFraudCheckResult>>();
-    let nextIndex = 0;
-    const workerCount = Math.min(3, targets.length);
-
-    const runWorker = async () => {
-      while (nextIndex < targets.length) {
-        if (batchSafetyRunIdRef.current !== runId) return;
-        const idx = nextIndex;
-        nextIndex += 1;
-        const cust = targets[idx];
-        const phoneKey =
-          toLocalBdPhone11(cust.phone) || cust.phone.trim() || cust.id;
-        const bizId = activeBusiness?.id || cust.businessId;
-
-        try {
-          let pending = phonePromises.get(phoneKey);
-          if (!pending) {
-            pending = dbService.checkCourierPhoneScore(cust.phone, bizId);
-            phonePromises.set(phoneKey, pending);
+    if (isRetryRun) {
+      setBatchSafetyModal((prev) => {
+        if (!prev) return prev;
+        const nextResults = [...prev.results];
+        for (const idx of indicesToRun) {
+          if (nextResults[idx]) {
+            nextResults[idx] = { ...nextResults[idx], check: null, error: null };
           }
-          const check = await pending;
-          if (batchSafetyRunIdRef.current !== runId) return;
-          setBatchSafetyModal((prev) => {
-            if (!prev) return prev;
-            const nextResults = [...prev.results];
-            nextResults[idx] = { customer: cust, check, error: null };
-            return {
-              ...prev,
-              completed: prev.completed + 1,
-              results: nextResults,
-            };
-          });
-        } catch (err) {
-          if (batchSafetyRunIdRef.current !== runId) return;
-          const message =
-            err instanceof Error ? err.message : 'Unable to check customer safety.';
-          setBatchSafetyModal((prev) => {
-            if (!prev) return prev;
-            const nextResults = [...prev.results];
-            nextResults[idx] = { customer: cust, check: null, error: message };
-            return {
-              ...prev,
-              completed: prev.completed + 1,
-              results: nextResults,
-            };
-          });
         }
-      }
-    };
+        return {
+          ...prev,
+          loading: true,
+          completed: Math.max(0, prev.total - indicesToRun.length),
+          results: nextResults,
+        };
+      });
+    } else {
+      setBatchSafetyModal({
+        loading: true,
+        total: targets.length,
+        completed: 0,
+        filter: 'all',
+        results: targets.map((customer) => ({
+          customer,
+          check: null,
+          error: null,
+        })),
+      });
+    }
 
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    const phoneResults = new Map<string, PhoneFraudCheckResult>();
+    const waitMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    for (let pos = 0; pos < indicesToRun.length; pos += 1) {
+      if (batchSafetyRunIdRef.current !== runId) return;
+      const idx = indicesToRun[pos];
+      const cust = targets[idx];
+      const phoneKey =
+        toLocalBdPhone11(cust.phone) || cust.phone.trim() || cust.id;
+      const bizId = activeBusiness?.id || cust.businessId;
+
+      try {
+        let check = phoneResults.get(phoneKey);
+        const fromMemoryCache = Boolean(check);
+        if (!check) {
+          check = await dbService.checkCourierPhoneScore(cust.phone, bizId);
+          if (batchSafetyRunIdRef.current !== runId) return;
+          if (check.pathaoStats?.rateLimited) {
+            await waitMs(3800);
+            if (batchSafetyRunIdRef.current !== runId) return;
+            check = await dbService.checkCourierPhoneScore(cust.phone, bizId);
+          }
+          if (!check.pathaoStats?.rateLimited) {
+            phoneResults.set(phoneKey, check);
+          }
+        }
+        if (batchSafetyRunIdRef.current !== runId) return;
+        setBatchSafetyModal((prev) => {
+          if (!prev) return prev;
+          const nextResults = [...prev.results];
+          nextResults[idx] = { customer: cust, check: check ?? null, error: null };
+          return {
+            ...prev,
+            completed: prev.completed + 1,
+            results: nextResults,
+          };
+        });
+        if (!fromMemoryCache && !check.pathaoStats?.cached && pos < indicesToRun.length - 1) {
+          await waitMs(250);
+        }
+      } catch (err) {
+        if (batchSafetyRunIdRef.current !== runId) return;
+        const message =
+          err instanceof Error ? err.message : 'Unable to check customer safety.';
+        setBatchSafetyModal((prev) => {
+          if (!prev) return prev;
+          const nextResults = [...prev.results];
+          nextResults[idx] = { customer: cust, check: null, error: message };
+          return {
+            ...prev,
+            completed: prev.completed + 1,
+            results: nextResults,
+          };
+        });
+      }
+    }
+
     if (batchSafetyRunIdRef.current !== runId) return;
     setBatchSafetyModal((prev) => (prev ? { ...prev, loading: false } : prev));
   };
@@ -1021,24 +1055,25 @@ export const CustomersPage: React.FC = () => {
     setBatchPathaoOpen(true);
     setBatchChecksLoading(true);
     try {
-      const entries = await Promise.all(
-        selectedCustomers.map(async (c) => {
-          try {
-            const check = await dbService.checkCourierPhoneScore(
+      const phoneCache = new Map<string, PhoneFraudCheckResult>();
+      for (const c of selectedCustomers) {
+        const phoneKey = toLocalBdPhone11(c.phone) || c.phone.trim() || c.id;
+        try {
+          let check = phoneCache.get(phoneKey);
+          if (!check) {
+            check = await dbService.checkCourierPhoneScore(
               c.phone,
               activeBusiness?.id || c.businessId
             );
-            return [c.id, check] as const;
-          } catch {
-            return null;
+            if (!check.pathaoStats?.rateLimited) {
+              phoneCache.set(phoneKey, check);
+            }
           }
-        })
-      );
-      const nextChecks: Record<string, PhoneFraudCheckResult> = {};
-      for (const entry of entries) {
-        if (entry) nextChecks[entry[0]] = entry[1];
+          setBatchPhoneChecks((prev) => ({ ...prev, [c.id]: check! }));
+        } catch {
+          // continue checking remaining customers
+        }
       }
-      setBatchPhoneChecks(nextChecks);
     } finally {
       setBatchChecksLoading(false);
     }
@@ -3446,44 +3481,72 @@ export const CustomersPage: React.FC = () => {
               </div>
 
               {/* Modal Footer */}
-              <div className="pt-3 border-t border-zinc-200 dark:border-[#27272a] flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-2 shrink-0">
-                <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Tip: Uncheck any customer above or click Unselect Risky before dispatching.
-                </div>
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  {counts.risky > 0 && (
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      className="text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/10"
-                      onClick={() => {
-                        setSelectedIds((prev) => {
-                          const next = new Set(prev);
-                          for (const id of riskyIds) next.delete(id);
-                          return next;
-                        });
-                        batchSafetyRunIdRef.current += 1;
-                        setBatchSafetyModal(null);
-                      }}
-                    >
-                      <ShieldAlert className="w-3.5 h-3.5" />
-                      <span>Unselect Risky ({counts.risky})</span>
-                    </Button>
-                  )}
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => {
-                      batchSafetyRunIdRef.current += 1;
-                      setBatchSafetyModal(null);
-                    }}
-                  >
-                    Close
-                  </Button>
-                </div>
-              </div>
+              {(() => {
+                const retryIndices: number[] = [];
+                batchSafetyModal.results.forEach((item, idx) => {
+                  if (
+                    item.error ||
+                    item.check?.pathaoStats?.rateLimited ||
+                    (item.check?.pathaoStats &&
+                      !item.check.pathaoStats.available &&
+                      /too many|rate limit|429/i.test(item.check.pathaoStats.error || ''))
+                  ) {
+                    retryIndices.push(idx);
+                  }
+                });
+                return (
+                  <div className="pt-3 border-t border-zinc-200 dark:border-[#27272a] flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-2 shrink-0">
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      Tip: Uncheck any customer above or click Unselect Risky before dispatching.
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      {!batchSafetyModal.loading && retryIndices.length > 0 && (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          className="text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-500/30 hover:bg-amber-50 dark:hover:bg-amber-500/10"
+                          onClick={() => void handleCheckSelectedCustomersSafety(retryIndices)}
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          <span>Retry Throttled ({retryIndices.length})</span>
+                        </Button>
+                      )}
+                      {counts.risky > 0 && (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          className="text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/30 hover:bg-red-50 dark:hover:bg-red-500/10"
+                          onClick={() => {
+                            setSelectedIds((prev) => {
+                              const next = new Set(prev);
+                              for (const id of riskyIds) next.delete(id);
+                              return next;
+                            });
+                            batchSafetyRunIdRef.current += 1;
+                            setBatchSafetyModal(null);
+                          }}
+                        >
+                          <ShieldAlert className="w-3.5 h-3.5" />
+                          <span>Unselect Risky ({counts.risky})</span>
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          batchSafetyRunIdRef.current += 1;
+                          setBatchSafetyModal(null);
+                        }}
+                      >
+                        Close
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           );
         })()}

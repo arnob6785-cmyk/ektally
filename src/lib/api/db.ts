@@ -136,6 +136,15 @@ export interface DispatchPathaoOptions {
   existing?: PathaoParcel;
   courierIntegrationId?: string;
   courierProvider?: CourierProvider;
+  estimatedDeliveryFee?: number;
+  customerSync?: {
+    actualDeliveryCharge?: number | null;
+    deliveryCharge?: number;
+    amountToCollect?: number;
+    district?: string;
+    zone?: string;
+    area?: string;
+  };
 }
 
 export function getDefaultBusinessId(uid: string): string {
@@ -157,6 +166,72 @@ export interface CourierParcelLookupResult {
   itemQuantity: number;
   itemWeight: number;
   courierName: string;
+}
+
+export interface PathaoPricePlanResult {
+  basePrice: number;
+  discount: number;
+  promoDiscount: number;
+  additionalCharge: number;
+  deliveryFee: number;
+  codEnabled: boolean;
+  codPercentage: number;
+  codFee: number;
+  totalFee: number;
+}
+
+export interface PathaoOrderBillingResult {
+  consignment_id: string;
+  order_status: string;
+  order_status_slug?: string;
+  delivery_fee: number;
+  cod_fee: number;
+  return_fee: number;
+  additional_charge?: number;
+  discount?: number;
+  total_fee: number;
+  has_billing_breakdown?: boolean;
+  mapped_customer_status?: CustomerOrderStatus | null;
+  updated_at?: string;
+  pathaoParcels?: PathaoParcel[];
+}
+
+export interface PathaoSyncSuggestion {
+  customerId: string;
+  parcelId: string;
+  consignmentId: string;
+  customerName: string;
+  customerPhone: string;
+  currentCustomerStatus: CustomerOrderStatus | string;
+  suggestedCustomerStatus: CustomerOrderStatus | null;
+  pathaoRawStatus: string;
+  currentActualDeliveryCharge: number | null;
+  customerDeliveryCharge: number;
+  extractedTotalFee: number;
+  deliveryFee: number;
+  codFee: number;
+  returnFee: number;
+  hasBillingBreakdown: boolean;
+  statusChanged: boolean;
+  feeChanged: boolean;
+  isTrackable: boolean;
+  updatedAt: string;
+}
+
+export interface PathaoSyncResult {
+  configured: boolean;
+  checkedCount: number;
+  updatedParcelsCount: number;
+  rateLimited: boolean;
+  suggestions: PathaoSyncSuggestion[];
+  pathaoParcels?: PathaoParcel[];
+}
+
+export interface BulkPathaoStatusUpdateInput {
+  customerId: string;
+  orderStatus: CustomerOrderStatus;
+  actualDeliveryCharge?: number | null;
+  returnReason?: string;
 }
 
 interface WorkspaceSnapshot {
@@ -574,6 +649,19 @@ export interface BusinessDataAdapter {
   fetchPathaoCities(ctx?: PathaoMerchantContext): Promise<PathaoCityOption[]>;
   fetchPathaoZones(cityId: number, ctx?: PathaoMerchantContext): Promise<PathaoZoneOption[]>;
   fetchPathaoAreas(zoneId: number, ctx?: PathaoMerchantContext): Promise<PathaoAreaOption[]>;
+  parseAddressLocation(
+    address: string,
+    ctx?: PathaoMerchantContext
+  ): Promise<{
+    district: string | null;
+    zone: string | null;
+    area: string | null;
+    cityId: number;
+    zoneId: number;
+    areaId: number;
+    matched: boolean;
+    source: 'pathao' | 'local';
+  }>;
   checkCourierPhoneScore(phone: string, businessId?: string): Promise<PhoneFraudCheckResult>;
   lookupCourierParcel(params: {
     consignmentId?: string;
@@ -1332,7 +1420,8 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
     customer: Customer,
     orderStatus: CustomerOrderStatus,
     bookedDate?: string,
-    returnReason?: string
+    returnReason?: string,
+    actualDeliveryCharge?: number | null
   ): Promise<void> {
     const res = await apiFetch<{
       customers: Customer[];
@@ -1341,7 +1430,12 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
       activityLogs: ActivityLog[];
     }>(`/api/customers/${encodeURIComponent(customer.id)}/status`, {
       method: 'PATCH',
-      body: JSON.stringify({ orderStatus, bookedDate, returnReason }),
+      body: JSON.stringify({
+        orderStatus,
+        bookedDate,
+        returnReason,
+        ...(actualDeliveryCharge !== undefined ? { actualDeliveryCharge } : {}),
+      }),
     });
     const hydrated = hydrateTimestamps(res);
     this.patchWorkspace(user.uid, {
@@ -1350,6 +1444,30 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
       ...(hydrated.productStockLogs ? { productStockLogs: hydrated.productStockLogs } : {}),
       activityLogs: hydrated.activityLogs,
     });
+  }
+
+  async bulkApplyPathaoStatuses(
+    user: AppUser,
+    updates: BulkPathaoStatusUpdateInput[]
+  ): Promise<{ appliedCount: number }> {
+    const res = await apiFetch<{
+      appliedCount: number;
+      customers: Customer[];
+      products?: Product[];
+      productStockLogs?: ProductStockLog[];
+      activityLogs: ActivityLog[];
+    }>('/api/customers/bulk-apply-pathao', {
+      method: 'POST',
+      body: JSON.stringify({ updates }),
+    });
+    const hydrated = hydrateTimestamps(res);
+    this.patchWorkspace(user.uid, {
+      customers: hydrated.customers,
+      ...(hydrated.products ? { products: hydrated.products } : {}),
+      ...(hydrated.productStockLogs ? { productStockLogs: hydrated.productStockLogs } : {}),
+      activityLogs: hydrated.activityLogs,
+    });
+    return { appliedCount: res.appliedCount };
   }
 
   async approveWebsiteOrder(
@@ -1828,6 +1946,102 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
     return Array.isArray(data.areas) ? data.areas : [];
   }
 
+  async parseAddressLocation(
+    address: string,
+    ctx?: PathaoMerchantContext
+  ): Promise<{
+    district: string | null;
+    zone: string | null;
+    area: string | null;
+    cityId: number;
+    zoneId: number;
+    areaId: number;
+    matched: boolean;
+    source: 'pathao' | 'local';
+  }> {
+    return apiFetch('/api/pathao/parse-address', {
+      method: 'POST',
+      headers: buildMerchantHeaders(ctx),
+      body: JSON.stringify({ address }),
+    });
+  }
+
+  async fetchPathaoPricePlan(
+    params: {
+      storeId?: number;
+      cityId: number;
+      zoneId: number;
+      itemType?: 1 | 2;
+      deliveryType?: 12 | 48;
+      itemWeight?: number;
+      amountToCollect?: number;
+    },
+    ctx?: PathaoMerchantContext
+  ): Promise<PathaoPricePlanResult> {
+    return apiFetch<PathaoPricePlanResult>('/api/pathao/price-plan', {
+      method: 'POST',
+      headers: buildMerchantHeaders(ctx),
+      body: JSON.stringify({
+        integrationId: ctx?.integrationId,
+        store_id: params.storeId,
+        recipient_city: params.cityId,
+        recipient_zone: params.zoneId,
+        item_type: params.itemType ?? 2,
+        delivery_type: params.deliveryType ?? 48,
+        item_weight: params.itemWeight ?? 0.5,
+        amount_to_collect: params.amountToCollect ?? 0,
+      }),
+    });
+  }
+
+  async fetchPathaoOrderDetail(
+    consignmentId: string,
+    ctx?: PathaoMerchantContext & { userId?: string; forceRefresh?: boolean }
+  ): Promise<PathaoOrderBillingResult> {
+    const q = new URLSearchParams();
+    if (ctx?.integrationId) q.set('integrationId', ctx.integrationId);
+    if (ctx?.forceRefresh) q.set('refresh', '1');
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    const res = await apiFetch<PathaoOrderBillingResult>(
+      `/api/pathao/orders/${encodeURIComponent(consignmentId.trim())}${qs}`,
+      {
+        method: 'GET',
+        headers: buildMerchantHeaders(ctx),
+      }
+    );
+    if (ctx?.userId && Array.isArray(res.pathaoParcels)) {
+      const hydrated = hydrateTimestamps({ pathaoParcels: res.pathaoParcels });
+      this.patchWorkspace(ctx.userId, { pathaoParcels: hydrated.pathaoParcels });
+    }
+    return res;
+  }
+
+  async syncTrackablePathaoOrders(
+    user: AppUser,
+    options?: {
+      businessId?: string;
+      customerIds?: string[];
+      forceRefresh?: boolean;
+      maxUncached?: number;
+    }
+  ): Promise<PathaoSyncResult> {
+    const res = await apiFetch<PathaoSyncResult>('/api/pathao/sync-trackable', {
+      method: 'POST',
+      headers: buildMerchantHeaders({ businessId: options?.businessId }),
+      body: JSON.stringify({
+        businessId: options?.businessId || '',
+        customerIds: options?.customerIds,
+        forceRefresh: Boolean(options?.forceRefresh),
+        maxUncached: options?.maxUncached,
+      }),
+    });
+    if (Array.isArray(res.pathaoParcels)) {
+      const hydrated = hydrateTimestamps({ pathaoParcels: res.pathaoParcels });
+      this.patchWorkspace(user.uid, { pathaoParcels: hydrated.pathaoParcels });
+    }
+    return res;
+  }
+
   async checkCourierPhoneScore(
     phone: string,
     businessId?: string
@@ -1920,18 +2134,23 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
       });
       consignmentId = String(data.consignment_id || '').slice(0, 80);
       orderStatus = String(data.order_status || 'Pending').slice(0, 80) || 'Pending';
-      deliveryFee = Math.max(0, Number(data.delivery_fee || 0));
+      const apiDeliveryFee = Math.max(0, Number(data.delivery_fee || 0));
+      deliveryFee =
+        apiDeliveryFee > 0
+          ? apiDeliveryFee
+          : Math.max(0, Number(options.estimatedDeliveryFee || 0));
       dispatchMode = 'api';
     } else if (!existing || existing.dispatchMode === 'queued') {
       consignmentId = '';
       orderStatus = 'Queued (Draft)';
-      deliveryFee = 0;
+      deliveryFee = Math.max(0, Number(options.estimatedDeliveryFee || 0));
       dispatchMode = 'queued';
     }
 
     const res = await apiFetch<{
       parcelId: string;
       pathaoParcels: PathaoParcel[];
+      customers?: Customer[];
       activityLogs: ActivityLog[];
     }>('/api/pathao-parcels/save', {
       method: 'POST',
@@ -1967,12 +2186,14 @@ class ApiBusinessAdapter implements BusinessDataAdapter {
           orderStatus,
           dispatchMode,
         },
+        ...(options.customerSync ? { customerSync: options.customerSync } : {}),
       }),
     });
 
     const hydrated = hydrateTimestamps(res);
     this.patchWorkspace(user.uid, {
       pathaoParcels: hydrated.pathaoParcels,
+      ...(hydrated.customers ? { customers: hydrated.customers } : {}),
       activityLogs: hydrated.activityLogs,
     });
 

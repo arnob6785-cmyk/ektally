@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { isValidBdPhone, normalizeBdPhone } from '../utils.ts';
+import { isValidFontSizeValue, isValidLogoSizeValue } from '../receiptSizing.ts';
 
 export const loginSchema = z.object({
   email: z.string().trim().email('Enter a valid email address.').max(254),
@@ -521,8 +522,8 @@ const receiptLineItemSchema = z.object({
   total: z.coerce.number().min(0).max(999999999),
 });
 
-export const receiptTemplateSchema = z.object({
-  businessName: z.string().trim().min(1, 'Business name is required.').max(140),
+const receiptTemplateBaseObject = z.object({
+  businessName: z.string().trim().max(140).default(''),
   businessTagline: z.string().trim().max(160).default(''),
   businessPhone: z.string().trim().max(40).default(''),
   businessAddress: z.string().trim().max(240).default(''),
@@ -530,8 +531,12 @@ export const receiptTemplateSchema = z.object({
   logoType: z.enum(['monogram', 'uploaded', 'minimal_text']),
   logoText: z.string().trim().max(8).default('BD'),
   logoDataUrl: z.string().max(80000).default(''),
-  logoSize: z.enum(['sm', 'md', 'lg']),
-  logoPosition: z.enum(['left', 'center']),
+  logoSize: z
+    .string()
+    .trim()
+    .max(16)
+    .refine(isValidLogoSizeValue, 'Choose a valid logo size preset or percentage (60–180%).'),
+  logoPosition: z.enum(['left', 'center', 'right']),
   textStyle: z.enum([
     'modern_sans',
     'classic_serif',
@@ -540,7 +545,11 @@ export const receiptTemplateSchema = z.object({
     'compact_grotesk',
     'bangla_clean',
   ]),
-  fontSizeScale: z.enum(['sm', 'md', 'lg']),
+  fontSizeScale: z
+    .string()
+    .trim()
+    .max(16)
+    .refine(isValidFontSizeValue, 'Choose a valid font scale preset or percentage (75–185%).'),
   accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Choose a valid 6-digit hex accent color.'),
   headerBgColor: z
     .string()
@@ -552,63 +561,96 @@ export const receiptTemplateSchema = z.object({
     'thermal_58mm',
     'sticker_4x6',
     'sticker_3x2',
+    'sticker_2x3',
     'dark_luxury',
   ]),
   footerNote: z.string().trim().max(400).default(''),
 });
 
-export const customerReceiptSchema = receiptTemplateSchema.extend({
-  receiptNumber: z
-    .string()
-    .trim()
-    .min(1, 'Receipt number is required.')
-    .max(50)
-    .regex(/^[a-zA-Z0-9_-]+$/, 'Receipt number can only contain letters, numbers, hyphens, and underscores.'),
-  issueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD date format.'),
-  issueTime: z.string().trim().max(30).default(''),
-  status: z.enum(['paid', 'partial', 'cod', 'unpaid']),
-  paymentMethod: z.enum([
-    'Cash on Delivery',
-    'bKash',
-    'Nagad',
-    'Rocket',
-    'Bank Transfer',
-    'Cash',
-    'Card',
-  ]),
-  customerName: z.string().trim().min(1, 'Customer name is required.').max(140),
-  customerPhone: z
-    .string()
-    .trim()
-    .max(40)
-    .refine((v) => !v || isValidBdPhone(v), {
-      message: 'Use a valid BD carrier phone (+8801XXXXXXXXX) or leave blank.',
-    })
-    .transform((v) => (v ? normalizeBdPhone(v) : ''))
-    .default(''),
-  customerEmail: z.string().trim().max(140).default(''),
-  customerAddress: z.string().trim().max(240).default(''),
-  customerDistrict: z.string().trim().max(80).default('Dhaka'),
-  deliveryZone: z.enum(['inside_dhaka', 'outside_dhaka', 'pickup']),
-  courierName: z.string().trim().max(80).default(''),
-  items: z.array(receiptLineItemSchema).min(1, 'Add at least 1 item to generate a receipt.').max(30),
-  currency: z.enum(['BDT', 'USD']),
-  subtotal: z.coerce.number().min(0).max(999999999),
-  deliveryCharge: z.coerce.number().min(0).max(999999999),
-  discountAmount: z.coerce.number().min(0).max(999999999),
-  vatPercent: z.coerce.number().min(0).max(100),
-  vatAmount: z.coerce.number().min(0).max(999999999),
-  grandTotal: z.coerce.number().min(0).max(999999999),
-  paidAmount: z.coerce.number().min(0).max(999999999),
-  dueAmount: z.coerce.number().min(0).max(999999999),
-  isCourierSticker: z.boolean().optional().default(false),
-  pathaoConsignmentId: z.string().trim().max(100).default(''),
-  pathaoOrderId: z.string().trim().max(100).default(''),
-  recipientZone: z.string().trim().max(80).default(''),
-  recipientArea: z.string().trim().max(80).default(''),
-  itemQuantity: z.coerce.number().int().min(1).max(99999).default(1),
-  itemWeight: z.coerce.number().min(0.1).max(500).default(0.5),
+function hasBrandNameOrLogo(data: {
+  businessName: string;
+  logoType: 'monogram' | 'uploaded' | 'minimal_text';
+  logoDataUrl: string;
+  logoText: string;
+}) {
+  const hasName = data.businessName.trim().length > 0;
+  const hasUploadedLogo = data.logoType === 'uploaded' && data.logoDataUrl.trim().length > 0;
+  const hasMonogram = data.logoType === 'monogram' && data.logoText.trim().length > 0;
+  return hasName || hasUploadedLogo || hasMonogram;
+}
+
+export const receiptTemplateSchema = receiptTemplateBaseObject.superRefine((data, ctx) => {
+  if (!hasBrandNameOrLogo(data)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['businessName'],
+      message: 'Business name is required unless a business logo is set.',
+    });
+  }
 });
+
+export const customerReceiptSchema = receiptTemplateBaseObject
+  .extend({
+    receiptNumber: z
+      .string()
+      .trim()
+      .min(1, 'Receipt number is required.')
+      .max(50)
+      .regex(/^[a-zA-Z0-9_-]+$/, 'Receipt number can only contain letters, numbers, hyphens, and underscores.'),
+    issueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD date format.'),
+    issueTime: z.string().trim().max(30).default(''),
+    status: z.enum(['paid', 'partial', 'cod', 'unpaid']),
+    paymentMethod: z.enum([
+      'Cash on Delivery',
+      'bKash',
+      'Nagad',
+      'Rocket',
+      'Bank Transfer',
+      'Cash',
+      'Card',
+    ]),
+    customerName: z.string().trim().min(1, 'Customer name is required.').max(140),
+    customerPhone: z
+      .string()
+      .trim()
+      .max(40)
+      .refine((v) => !v || isValidBdPhone(v), {
+        message: 'Use a valid BD carrier phone (+8801XXXXXXXXX) or leave blank.',
+      })
+      .transform((v) => (v ? normalizeBdPhone(v) : ''))
+      .default(''),
+    customerEmail: z.string().trim().max(140).default(''),
+    customerAddress: z.string().trim().max(240).default(''),
+    customerDistrict: z.string().trim().max(80).default('Dhaka'),
+    deliveryZone: z.enum(['inside_dhaka', 'outside_dhaka', 'pickup']),
+    courierName: z.string().trim().max(80).default(''),
+    items: z.array(receiptLineItemSchema).min(1, 'Add at least 1 item to generate a receipt.').max(30),
+    currency: z.enum(['BDT', 'USD']),
+    subtotal: z.coerce.number().min(0).max(999999999),
+    deliveryCharge: z.coerce.number().min(0).max(999999999),
+    discountAmount: z.coerce.number().min(0).max(999999999),
+    vatPercent: z.coerce.number().min(0).max(100),
+    vatAmount: z.coerce.number().min(0).max(999999999),
+    grandTotal: z.coerce.number().min(0).max(999999999),
+    paidAmount: z.coerce.number().min(0).max(999999999),
+    dueAmount: z.coerce.number().min(0).max(999999999),
+    isCourierSticker: z.boolean().optional().default(false),
+    pathaoConsignmentId: z.string().trim().max(100).default(''),
+    pathaoOrderId: z.string().trim().max(100).default(''),
+    recipientZone: z.string().trim().max(80).default(''),
+    recipientArea: z.string().trim().max(80).default(''),
+    itemQuantity: z.coerce.number().int().min(1).max(99999).default(1),
+    itemWeight: z.coerce.number().min(0.1).max(500).default(0.5),
+  })
+  .superRefine((data, ctx) => {
+    if (!hasBrandNameOrLogo(data)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['businessName'],
+        message: 'Business name is required unless a business logo is set.',
+      });
+    }
+  });
 
 export const userProfileSchema = z.object({
   displayName: z

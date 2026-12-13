@@ -9,12 +9,14 @@ import {
   FilePlus2,
   ImagePlus,
   Loader2,
+  Minus,
   PackagePlus,
   Plus,
   Printer,
   RotateCcw,
   Save,
   Search,
+  Sparkles,
   Tag,
   Trash2,
   Truck,
@@ -22,17 +24,37 @@ import {
 import { DashboardShell } from '../components/layout/DashboardShell';
 import { ReceiptPreview } from '../components/receipts/ReceiptPreview';
 import { Button, Card, Input, Select } from '../components/ui';
+import { SearchableCombobox } from '../components/ui/SearchableCombobox';
 import { useAuth } from '../hooks/useAuth';
 import { useLanguage } from '../context/LanguageContext';
 import { useMode } from '../context/ModeContext';
 import {
   useCustomerReceipts,
   useCustomers,
+  usePathaoParcels,
   useProducts,
   useReceiptTemplate,
   useSettings,
 } from '../hooks/useBusinessData';
-import { dbService } from '../lib/api/db';
+import {
+  dbService,
+  PathaoAreaOption,
+  PathaoCityOption,
+  PathaoZoneOption,
+} from '../lib/api/db';
+import {
+  FONT_SCALE_MAX,
+  FONT_SCALE_MIN,
+  LOGO_SCALE_MAX,
+  LOGO_SCALE_MIN,
+  resolveFontScalePercent,
+  resolveLogoScalePercent,
+} from '../lib/receiptSizing';
+import {
+  getAreaSuggestionsForZone,
+  getZoneSuggestionsForDistrict,
+  parseBdAddressDetails,
+} from '../lib/bdLocations';
 import { processImageAsset } from '../lib/api/storage';
 import { downloadReceiptAsPdf, downloadReceiptAsPng } from '../lib/receiptRenderer';
 import {
@@ -50,6 +72,7 @@ import {
   normalizeBdPhone,
   normalizeCustomerOrderStatus,
   RECEIPT_PAYMENT_METHODS,
+  toLocalBdPhone11,
 } from '../lib/utils';
 import {
   CustomerReceiptFormValues,
@@ -81,9 +104,18 @@ const PAPER_FORMAT_LABELS: Record<ReceiptPaperStyle, string> = {
   pos_thermal: 'POS 80mm Thermal',
   thermal_58mm: '58mm Mini Thermal',
   sticker_4x6: '4×6" Shipping Sticker',
-  sticker_3x2: '3×2" Box Sticker',
+  sticker_3x2: '75×50mm (3×2") Sticker',
+  sticker_2x3: '50×75mm (2×3") Sticker',
   dark_luxury: 'Dark Sheet (A4)',
 };
+
+const QUICK_PAPER_PRESETS: Array<{ id: ReceiptPaperStyle; label: string }> = [
+  { id: 'sticker_2x3', label: '50×75mm (2×3")' },
+  { id: 'sticker_3x2', label: '75×50mm (3×2")' },
+  { id: 'sticker_4x6', label: '4×6" Label' },
+  { id: 'pos_thermal', label: '80mm POS' },
+  { id: 'a4_clean', label: 'A4 Sheet' },
+];
 
 const TEXT_STYLE_OPTIONS: Array<{ value: ReceiptTextStyle; label: string }> = [
   { value: 'modern_sans', label: 'Modern Sans' },
@@ -153,7 +185,7 @@ function buildInitialDraft(
   const items: ReceiptLineItem[] = [
     { name: 'Signature Product', sku: 'BD-ITEM-01', qty: 1, unitPrice: 1250, total: 1250 },
   ];
-  const deliveryCharge = 70;
+  const deliveryCharge = 0;
   const totals = computeTotals(items, deliveryCharge, 0, 0, 0);
   const { date, time } = getNowDhakaDateTime();
 
@@ -214,6 +246,7 @@ export const ReceiptsPage: React.FC = () => {
   const { settings } = useSettings(user, isAuthorized);
   const { products: allProducts } = useProducts(user, isAuthorized);
   const { customers: allCustomers } = useCustomers(user, isAuthorized);
+  const { parcels: allParcels } = usePathaoParcels(user, isAuthorized);
   const { template } = useReceiptTemplate(user, isAuthorized);
   const { receipts: allReceipts, loading: receiptsLoading, error: receiptsError } =
     useCustomerReceipts(user, isAuthorized);
@@ -231,6 +264,11 @@ export const ReceiptsPage: React.FC = () => {
     [allCustomers, mode, matchesBusiness]
   );
 
+  const parcels = useMemo(
+    () => (mode === 'business' ? allParcels.filter((p) => matchesBusiness(p.businessId)) : []),
+    [allParcels, mode, matchesBusiness]
+  );
+
   const receipts = useMemo(
     () =>
       mode === 'business'
@@ -239,7 +277,7 @@ export const ReceiptsPage: React.FC = () => {
     [allReceipts, mode, matchesBusiness]
   );
 
-  const [activeTab, setActiveTab] = useState<StudioTab>('brand');
+  const [activeTab, setActiveTab] = useState<StudioTab>('customer');
   const [editingReceipt, setEditingReceipt] = useState<CustomerReceipt | undefined>(undefined);
   const [draft, setDraft] = useState<CustomerReceiptFormValues>(() =>
     buildInitialDraft('EkTally', '', 'Dhaka, Bangladesh', 'BDT')
@@ -249,6 +287,7 @@ export const ReceiptsPage: React.FC = () => {
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [loadedFromCustomerOrder, setLoadedFromCustomerOrder] = useState(false);
   const [pullingPathao, setPullingPathao] = useState(false);
+  const [detectingAddress, setDetectingAddress] = useState(false);
   const [selectedProductId, setSelectedProductId] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -261,6 +300,185 @@ export const ReceiptsPage: React.FC = () => {
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
   );
+
+  const customerOptions = useMemo(
+    () => [
+      { value: '', label: 'Select saved customer or enter manually...' },
+      ...customers.map((c) => ({
+        value: c.id,
+        label: `${c.serialNumber ? `#${c.serialNumber} · ` : ''}${c.name} (${c.phone}) — ${c.district || 'Dhaka'}`,
+      })),
+    ],
+    [customers]
+  );
+
+  const [pathaoCities, setPathaoCities] = useState<PathaoCityOption[]>([]);
+  const [pathaoZones, setPathaoZones] = useState<PathaoZoneOption[]>([]);
+  const [pathaoAreas, setPathaoAreas] = useState<PathaoAreaOption[]>([]);
+
+  useEffect(() => {
+    if (!isAuthorized) return;
+    let cancelled = false;
+    void dbService
+      .fetchPathaoCities({
+        userId: user?.uid,
+        userEmail: user?.email,
+        businessId: activeBusinessId,
+      })
+      .then((list) => {
+        if (!cancelled) setPathaoCities(list);
+      })
+      .catch(() => {
+        // Optional Pathao city enrichment
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthorized, user?.uid, user?.email, activeBusinessId]);
+
+  const activePathaoCityId = useMemo(() => {
+    const dist = (draft.customerDistrict || '').trim().toLowerCase();
+    if (!dist || pathaoCities.length === 0) return 0;
+    const aliases =
+      dist === 'chattogram'
+        ? ['chattogram', 'chittagong']
+        : dist === 'cumilla'
+        ? ['cumilla', 'comilla']
+        : dist === 'bogura'
+        ? ['bogura', 'bogra']
+        : dist === 'jashore'
+        ? ['jashore', 'jessore']
+        : dist === 'barishal'
+        ? ['barishal', 'barisal']
+        : [dist];
+    const match =
+      pathaoCities.find((c) => aliases.includes(c.city_name.trim().toLowerCase())) ||
+      pathaoCities.find((c) =>
+        aliases.some((a) => c.city_name.trim().toLowerCase().includes(a))
+      );
+    return match?.city_id || 0;
+  }, [draft.customerDistrict, pathaoCities]);
+
+  useEffect(() => {
+    if (!isAuthorized || activePathaoCityId <= 0) {
+      setPathaoZones([]);
+      return;
+    }
+    let cancelled = false;
+    void dbService
+      .fetchPathaoZones(activePathaoCityId, {
+        userId: user?.uid,
+        userEmail: user?.email,
+        businessId: activeBusinessId,
+      })
+      .then((list) => {
+        if (!cancelled) setPathaoZones(list);
+      })
+      .catch(() => {
+        if (!cancelled) setPathaoZones([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthorized, activePathaoCityId, user?.uid, user?.email, activeBusinessId]);
+
+  const activePathaoZoneId = useMemo(() => {
+    const zVal = (draft.recipientZone || '').trim().toLowerCase();
+    if (!zVal || pathaoZones.length === 0) return 0;
+    const match =
+      pathaoZones.find((z) => z.zone_name.trim().toLowerCase() === zVal) ||
+      pathaoZones.find(
+        (z) =>
+          z.zone_name.trim().toLowerCase().includes(zVal) ||
+          zVal.includes(z.zone_name.trim().toLowerCase())
+      );
+    return match?.zone_id || 0;
+  }, [draft.recipientZone, pathaoZones]);
+
+  useEffect(() => {
+    if (!isAuthorized || activePathaoZoneId <= 0) {
+      setPathaoAreas([]);
+      return;
+    }
+    let cancelled = false;
+    void dbService
+      .fetchPathaoAreas(activePathaoZoneId, {
+        userId: user?.uid,
+        userEmail: user?.email,
+        businessId: activeBusinessId,
+      })
+      .then((list) => {
+        if (!cancelled) setPathaoAreas(list);
+      })
+      .catch(() => {
+        if (!cancelled) setPathaoAreas([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthorized, activePathaoZoneId, user?.uid, user?.email, activeBusinessId]);
+
+  const districtOptions = useMemo(() => {
+    const base = BD_DISTRICTS.map((d) => ({ value: d, label: d }));
+    if (
+      draft.customerDistrict &&
+      !BD_DISTRICTS.includes(draft.customerDistrict as (typeof BD_DISTRICTS)[number])
+    ) {
+      return [{ value: draft.customerDistrict, label: draft.customerDistrict }, ...base];
+    }
+    return base;
+  }, [draft.customerDistrict]);
+
+  const zoneOptions = useMemo(() => {
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    for (const z of pathaoZones) {
+      const name = z.zone_name.trim();
+      if (name && !seen.has(name.toLowerCase())) {
+        seen.add(name.toLowerCase());
+        merged.push(name);
+      }
+    }
+    for (const s of getZoneSuggestionsForDistrict(draft.customerDistrict || 'Dhaka')) {
+      const name = s.trim();
+      if (name && !seen.has(name.toLowerCase())) {
+        seen.add(name.toLowerCase());
+        merged.push(name);
+      }
+    }
+    const list = merged.map((z) => ({ value: z, label: z }));
+    if (draft.recipientZone && !seen.has(draft.recipientZone.trim().toLowerCase())) {
+      return [{ value: draft.recipientZone, label: draft.recipientZone }, ...list];
+    }
+    return list;
+  }, [draft.customerDistrict, draft.recipientZone, pathaoZones]);
+
+  const areaOptions = useMemo(() => {
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    for (const a of pathaoAreas) {
+      const name = a.area_name.trim();
+      if (name && !seen.has(name.toLowerCase())) {
+        seen.add(name.toLowerCase());
+        merged.push(name);
+      }
+    }
+    for (const s of getAreaSuggestionsForZone(
+      draft.customerDistrict || 'Dhaka',
+      draft.recipientZone || ''
+    )) {
+      const name = s.trim();
+      if (name && !seen.has(name.toLowerCase())) {
+        seen.add(name.toLowerCase());
+        merged.push(name);
+      }
+    }
+    const list = merged.map((a) => ({ value: a, label: a }));
+    if (draft.recipientArea && !seen.has(draft.recipientArea.trim().toLowerCase())) {
+      return [{ value: draft.recipientArea, label: draft.recipientArea }, ...list];
+    }
+    return list;
+  }, [draft.customerDistrict, draft.recipientZone, draft.recipientArea, pathaoAreas]);
 
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -478,17 +696,28 @@ export const ReceiptsPage: React.FC = () => {
     setConfirmDeleteId(null);
   }, [mode, activeBusinessId]);
 
-  // Keep draft businessName synced when user switches active business (for fresh/new receipts)
+  const prevActiveBizIdRef = useRef<string | undefined>(undefined);
+
+  // Keep draft businessName synced only when switching to a different active business
   useEffect(() => {
+    const nextId = activeBusiness?.id;
+    const prevId = prevActiveBizIdRef.current;
+    prevActiveBizIdRef.current = nextId;
     if (!activeBusiness?.name || editingReceipt) return;
-    setDraft((prev) => ({
-      ...prev,
-      businessName: activeBusiness.name,
-      logoText:
-        prev.logoType === 'monogram' && (!prev.logoText || prev.logoText === 'BD' || prev.logoText === 'ET')
-          ? activeBusiness.name.slice(0, 2).toUpperCase()
-          : prev.logoText,
-    }));
+    if (prevId === undefined || prevId === nextId) return;
+    setDraft((prev) => {
+      const hasLogo =
+        (prev.logoType === 'uploaded' && Boolean(prev.logoDataUrl?.trim())) ||
+        (prev.logoType === 'monogram' && Boolean(prev.logoText?.trim()));
+      return {
+        ...prev,
+        businessName: !prev.businessName.trim() && hasLogo ? '' : activeBusiness.name,
+        logoText:
+          prev.logoType === 'monogram' && (!prev.logoText || prev.logoText === 'BD' || prev.logoText === 'ET')
+            ? activeBusiness.name.slice(0, 2).toUpperCase()
+            : prev.logoText,
+      };
+    });
   }, [activeBusiness?.id, activeBusiness?.name, editingReceipt]);
 
   const updateDraftWithTotals = (
@@ -520,12 +749,24 @@ export const ReceiptsPage: React.FC = () => {
       cust.district.toLowerCase() === 'dhaka' || cust.district.toLowerCase() === 'savar';
     const zone: DeliveryZone = isDhaka ? 'inside_dhaka' : 'outside_dhaka';
     const charge =
-      cust.deliveryCharge !== undefined && cust.deliveryCharge > 0
-        ? cust.deliveryCharge
-        : isDhaka
-        ? 70
-        : 130;
+      cust.deliveryCharge !== undefined ? Math.max(0, Number(cust.deliveryCharge) || 0) : 0;
 
+    const custPhone11 = toLocalBdPhone11(cust.phone);
+    const matchedParcel =
+      parcels.find((p) => p.customerId === cust.id && Boolean(p.consignmentId)) ||
+      (custPhone11
+        ? parcels.find(
+            (p) =>
+              toLocalBdPhone11(p.recipientPhone) === custPhone11 && Boolean(p.consignmentId)
+          )
+        : undefined) ||
+      parcels.find((p) => p.customerId === cust.id) ||
+      (custPhone11
+        ? parcels.find((p) => toLocalBdPhone11(p.recipientPhone) === custPhone11)
+        : undefined) ||
+      null;
+
+    const parsedAddr = parseBdAddressDetails(cust.address || '');
     const custItems = getCustomerOrderItems(cust);
     let mappedItems: ReceiptLineItem[];
     if (custItems.length > 0) {
@@ -568,37 +809,82 @@ export const ReceiptsPage: React.FC = () => {
     }
 
     const totalQty = mappedItems.reduce((sum, it) => sum + (Number(it.qty) || 1), 0) || 1;
+    const paid = cust.paidAmount !== undefined ? Math.max(0, Number(cust.paidAmount) || 0) : 0;
+
     updateDraftWithTotals((prev) => ({
       ...prev,
+      receiptNumber: cust.serialNumber
+        ? `SL-${String(cust.serialNumber).padStart(4, '0')}`
+        : prev.receiptNumber,
       customerName: cust.name,
       customerPhone: cust.phone,
       customerEmail: cust.email,
-      customerDistrict: cust.district || 'Dhaka',
+      customerDistrict: cust.district || parsedAddr.district || 'Dhaka',
       customerAddress: cust.address,
       deliveryZone: zone,
       deliveryCharge: charge,
+      paidAmount: paid,
       items: mappedItems,
-      recipientZone: cust.zone || prev.recipientZone,
-      recipientArea: cust.area || prev.recipientArea,
-      pathaoOrderId: cust.merchantOrderId || (cust.serialNumber ? `SL-${cust.serialNumber}` : prev.pathaoOrderId),
-      itemQuantity: totalQty,
-      itemWeight: cust.itemWeight || prev.itemWeight || 0.5,
+      pathaoConsignmentId: matchedParcel?.consignmentId || '',
+      pathaoOrderId:
+        matchedParcel?.merchantOrderId ||
+        cust.merchantOrderId ||
+        (cust.serialNumber ? `SL-${cust.serialNumber}` : prev.pathaoOrderId),
+      recipientZone: cust.zone || parsedAddr.zone || '',
+      recipientArea: cust.area || parsedAddr.area || '',
+      itemQuantity: matchedParcel?.itemQuantity || totalQty,
+      itemWeight: matchedParcel?.itemWeight || cust.itemWeight || prev.itemWeight || 0.5,
+      courierName: matchedParcel?.courierProvider
+        ? COURIER_PROVIDER_LABELS[matchedParcel.courierProvider] || prev.courierName
+        : prev.courierName,
     }));
   };
 
   const handleDeliveryZoneChange = (zone: DeliveryZone) => {
-    const defaultCharge = zone === 'inside_dhaka' ? 70 : zone === 'outside_dhaka' ? 130 : 0;
     updateDraftWithTotals((prev) => ({
       ...prev,
       deliveryZone: zone,
-      deliveryCharge: defaultCharge,
       courierName:
         zone === 'pickup'
           ? 'Store Pickup / Rider'
           : prev.courierName === 'Store Pickup / Rider'
-          ? 'Steadfast Courier'
+          ? 'Pathao Courier'
           : prev.courierName,
     }));
+  };
+
+  const handleAutoDetectAddress = async () => {
+    const rawAddr = draft.customerAddress.trim();
+    if (rawAddr.length < 3) return;
+    const local = parseBdAddressDetails(rawAddr);
+    if (local.matched) {
+      setDraft((prev) => ({
+        ...prev,
+        customerDistrict: local.district || prev.customerDistrict,
+        recipientZone: local.zone || prev.recipientZone,
+        recipientArea: local.area || prev.recipientArea,
+      }));
+    }
+    setDetectingAddress(true);
+    try {
+      const remote = await dbService.parseAddressLocation(rawAddr, {
+        userId: user?.uid,
+        userEmail: user?.email,
+        businessId: activeBusinessId,
+      });
+      if (remote.matched) {
+        setDraft((prev) => ({
+          ...prev,
+          customerDistrict: remote.district || local.district || prev.customerDistrict,
+          recipientZone: remote.zone || local.zone || prev.recipientZone,
+          recipientArea: remote.area || local.area || '',
+        }));
+      }
+    } catch {
+      // local match already applied
+    } finally {
+      setDetectingAddress(false);
+    }
   };
 
   const handleLogoUpload = async (files: FileList | null) => {
@@ -1002,6 +1288,36 @@ export const ReceiptsPage: React.FC = () => {
   };
 
   const handlePrint = () => {
+    let pageRule = '@page { size: A4 portrait; margin: 8mm; }';
+    switch (draft.paperStyle) {
+      case 'sticker_2x3':
+        pageRule = '@page { size: 50.8mm 76.2mm; margin: 0; }';
+        break;
+      case 'sticker_3x2':
+        pageRule = '@page { size: 76.2mm 50.8mm; margin: 0; }';
+        break;
+      case 'sticker_4x6':
+        pageRule = '@page { size: 101.6mm 152.4mm; margin: 0; }';
+        break;
+      case 'pos_thermal':
+        pageRule = '@page { size: 80mm auto; margin: 2mm; }';
+        break;
+      case 'thermal_58mm':
+        pageRule = '@page { size: 58mm auto; margin: 2mm; }';
+        break;
+      case 'a5_half':
+        pageRule = '@page { size: A5 portrait; margin: 6mm; }';
+        break;
+      default:
+        pageRule = '@page { size: A4 portrait; margin: 8mm; }';
+    }
+    let styleEl = document.getElementById('ektally-print-page-style') as HTMLStyleElement | null;
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = 'ektally-print-page-style';
+      document.head.appendChild(styleEl);
+    }
+    styleEl.textContent = pageRule;
     window.print();
   };
 
@@ -1015,7 +1331,7 @@ export const ReceiptsPage: React.FC = () => {
       const resetItems: ReceiptLineItem[] = [
         { name: 'Signature Product', sku: 'BD-ITEM-01', qty: 1, unitPrice: 1250, total: 1250 },
       ];
-      const totals = computeTotals(resetItems, 70, 0, 0, 0);
+      const totals = computeTotals(resetItems, 0, 0, 0, 0);
       return {
         ...prev,
         receiptNumber: generateReceiptNumber(),
@@ -1031,7 +1347,7 @@ export const ReceiptsPage: React.FC = () => {
         deliveryZone: 'inside_dhaka',
         courierName: 'Pathao Courier',
         items: resetItems,
-        deliveryCharge: 70,
+        deliveryCharge: 0,
         discountAmount: 0,
         vatPercent: 0,
         paidAmount: 0,
@@ -1241,14 +1557,213 @@ export const ReceiptsPage: React.FC = () => {
         {/* Split Studio: Editor + Live Preview */}
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 sm:gap-6 items-start">
           {/* Editor Column */}
-          <Card className="xl:col-span-5 p-4 sm:p-5 space-y-5 no-print">
+          <Card className="xl:col-span-5 p-4 sm:p-5 space-y-4 no-print">
+            {/* Quick Print Format Switcher */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-medium text-zinc-400">Quick Format / Label Size</span>
+                <label className="inline-flex items-center gap-1.5 text-zinc-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.isCourierSticker)}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        isCourierSticker: e.target.checked,
+                      }))
+                    }
+                    className="rounded border-zinc-700 bg-zinc-900 text-[#22c55e] focus:ring-[#22c55e]"
+                  />
+                  <span>Sticker Barcode Mode</span>
+                </label>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {QUICK_PAPER_PRESETS.map((preset) => {
+                  const active = draft.paperStyle === preset.id;
+                  const isStickerPreset =
+                    preset.id === 'sticker_2x3' ||
+                    preset.id === 'sticker_3x2' ||
+                    preset.id === 'sticker_4x6';
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          paperStyle: preset.id,
+                          isCourierSticker: isStickerPreset ? true : false,
+                        }))
+                      }
+                      className={cn(
+                        'px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer',
+                        active
+                          ? 'bg-[#22c55e]/15 border-[#22c55e] text-[#4ade80]'
+                          : 'bg-zinc-50 dark:bg-[#09090b] border-zinc-200 dark:border-[#27272a] text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+                      )}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Quick Manual Font Size, Logo Size & Logo Position Toolbar */}
+              <div className="pt-2 border-t border-[#27272a]/70 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-medium text-zinc-400">Font Size</span>
+                    <span className="font-mono font-semibold text-[#4ade80]">
+                      {resolveFontScalePercent(draft.fontSizeScale)}%
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-label="Decrease font size"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          fontSizeScale: String(
+                            Math.max(
+                              FONT_SCALE_MIN,
+                              resolveFontScalePercent(prev.fontSizeScale) - 5
+                            )
+                          ),
+                        }))
+                      }
+                      className="w-7 h-7 rounded-md border border-[#27272a] bg-[#09090b] hover:bg-[#18181b] flex items-center justify-center text-zinc-300 cursor-pointer shrink-0"
+                    >
+                      <Minus className="w-3 h-3" />
+                    </button>
+                    <input
+                      type="range"
+                      aria-label="Manual font size adjuster"
+                      min={FONT_SCALE_MIN}
+                      max={FONT_SCALE_MAX}
+                      step={5}
+                      value={resolveFontScalePercent(draft.fontSizeScale)}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          fontSizeScale: e.target.value,
+                        }))
+                      }
+                      className="flex-1 accent-[#22c55e] cursor-pointer"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Increase font size"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          fontSizeScale: String(
+                            Math.min(
+                              FONT_SCALE_MAX,
+                              resolveFontScalePercent(prev.fontSizeScale) + 5
+                            )
+                          ),
+                        }))
+                      }
+                      className="w-7 h-7 rounded-md border border-[#27272a] bg-[#09090b] hover:bg-[#18181b] flex items-center justify-center text-zinc-300 cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-medium text-zinc-400">
+                      Logo ({resolveLogoScalePercent(draft.logoSize)}%)
+                    </span>
+                    <div className="inline-flex rounded border border-[#27272a] bg-[#09090b] overflow-hidden">
+                      {(['left', 'center', 'right'] as const).map((pos) => (
+                        <button
+                          key={pos}
+                          type="button"
+                          onClick={() =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              logoPosition: pos as ReceiptLogoPosition,
+                            }))
+                          }
+                          className={cn(
+                            'px-1.5 py-0.5 text-[10px] font-mono uppercase cursor-pointer transition-colors',
+                            draft.logoPosition === pos
+                              ? 'bg-[#22c55e]/20 text-[#4ade80] font-bold'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          )}
+                        >
+                          {pos === 'left' ? 'L' : pos === 'center' ? 'C' : 'R'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-label="Decrease logo size"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          logoSize: String(
+                            Math.max(
+                              LOGO_SCALE_MIN,
+                              resolveLogoScalePercent(prev.logoSize) - 10
+                            )
+                          ),
+                        }))
+                      }
+                      className="w-7 h-7 rounded-md border border-[#27272a] bg-[#09090b] hover:bg-[#18181b] flex items-center justify-center text-zinc-300 cursor-pointer shrink-0"
+                    >
+                      <Minus className="w-3 h-3" />
+                    </button>
+                    <input
+                      type="range"
+                      aria-label="Manual logo size adjuster"
+                      min={LOGO_SCALE_MIN}
+                      max={LOGO_SCALE_MAX}
+                      step={5}
+                      value={resolveLogoScalePercent(draft.logoSize)}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          logoSize: e.target.value,
+                        }))
+                      }
+                      className="flex-1 accent-[#22c55e] cursor-pointer"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Increase logo size"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          logoSize: String(
+                            Math.min(
+                              LOGO_SCALE_MAX,
+                              resolveLogoScalePercent(prev.logoSize) + 10
+                            )
+                          ),
+                        }))
+                      }
+                      className="w-7 h-7 rounded-md border border-[#27272a] bg-[#09090b] hover:bg-[#18181b] flex items-center justify-center text-zinc-300 cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             {/* Segmented Tab Bar */}
             <div className="grid grid-cols-3 gap-1.5 p-1 bg-[#09090b] border border-[#27272a] rounded-lg">
               {(
                 [
-                  { id: 'brand', label: t.receipts.brandStyleTab },
                   { id: 'customer', label: t.receipts.customerTab },
                   { id: 'items', label: t.receipts.itemsTotalsTab },
+                  { id: 'brand', label: t.receipts.brandStyleTab },
                 ] as const
               ).map((tab) => (
                 <button
@@ -1427,98 +1942,229 @@ export const ReceiptsPage: React.FC = () => {
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <Select
-                    label="Logo Size"
-                    value={draft.logoSize}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        logoSize: e.target.value as ReceiptLogoSize,
-                      }))
-                    }
-                  >
-                    <option value="sm">Small (Compact)</option>
-                    <option value="md">Medium (Standard)</option>
-                    <option value="lg">Large (Prominent)</option>
-                  </Select>
+                <div className="space-y-3 p-3 rounded-lg bg-[#09090b] border border-[#27272a]">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-medium text-zinc-300">
+                        Logo Size ({resolveLogoScalePercent(draft.logoSize)}%)
+                      </label>
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            { id: 'sm', label: 'S' },
+                            { id: 'md', label: 'M' },
+                            { id: 'lg', label: 'L' },
+                            { id: 'xl', label: 'XL' },
+                          ] as const
+                        ).map((preset) => {
+                          const targetPct = resolveLogoScalePercent(preset.id);
+                          const isActive =
+                            resolveLogoScalePercent(draft.logoSize) === targetPct;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  logoSize: preset.id as ReceiptLogoSize,
+                                }))
+                              }
+                              className={cn(
+                                'px-2 py-0.5 rounded border text-[11px] font-mono cursor-pointer',
+                                isActive
+                                  ? 'bg-[#22c55e]/15 border-[#22c55e] text-[#4ade80]'
+                                  : 'bg-[#121214] border-[#27272a] text-zinc-400 hover:text-zinc-100'
+                              )}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={LOGO_SCALE_MIN}
+                      max={LOGO_SCALE_MAX}
+                      step={5}
+                      value={resolveLogoScalePercent(draft.logoSize)}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, logoSize: e.target.value }))
+                      }
+                      className="w-full accent-[#22c55e] cursor-pointer"
+                    />
+                  </div>
 
-                  <Select
-                    label="Logo Position"
-                    value={draft.logoPosition}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        logoPosition: e.target.value as ReceiptLogoPosition,
-                      }))
-                    }
-                  >
-                    <option value="left">Left Aligned</option>
-                    <option value="center">Centered Header</option>
-                  </Select>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-medium text-zinc-300">
+                      Logo Position
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'left', label: 'Left' },
+                          { id: 'center', label: 'Center' },
+                          { id: 'right', label: 'Right' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              logoPosition: opt.id as ReceiptLogoPosition,
+                            }))
+                          }
+                          className={cn(
+                            'py-1.5 px-2 rounded-lg border text-xs font-medium cursor-pointer transition-colors',
+                            draft.logoPosition === opt.id
+                              ? 'bg-[#22c55e]/15 border-[#22c55e] text-[#4ade80]'
+                              : 'bg-[#121214] border-[#27272a] text-zinc-400 hover:text-zinc-100'
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <Select
-                    label="Typography (6 Fonts)"
-                    value={draft.textStyle}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        textStyle: e.target.value as ReceiptTextStyle,
-                      }))
-                    }
-                  >
-                    {TEXT_STYLE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </Select>
+                <div className="space-y-3 p-3 rounded-lg bg-[#09090b] border border-[#27272a]">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-medium text-zinc-300">
+                        Manual Font Size ({resolveFontScalePercent(draft.fontSizeScale)}%)
+                      </label>
+                      <div className="flex items-center gap-1">
+                        {([90, 100, 120, 140, 160] as const).map((pct) => {
+                          const isActive =
+                            resolveFontScalePercent(draft.fontSizeScale) === pct;
+                          return (
+                            <button
+                              key={pct}
+                              type="button"
+                              onClick={() =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  fontSizeScale: String(pct) as ReceiptFontSizeScale,
+                                }))
+                              }
+                              className={cn(
+                                'px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer',
+                                isActive
+                                  ? 'bg-[#22c55e]/15 border-[#22c55e] text-[#4ade80]'
+                                  : 'bg-[#121214] border-[#27272a] text-zinc-400 hover:text-zinc-100'
+                              )}
+                            >
+                              {pct}%
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            fontSizeScale: String(
+                              Math.max(
+                                FONT_SCALE_MIN,
+                                resolveFontScalePercent(prev.fontSizeScale) - 5
+                              )
+                            ),
+                          }))
+                        }
+                        className="px-2 py-1 rounded border border-[#27272a] bg-[#121214] text-xs text-zinc-300 hover:text-white cursor-pointer"
+                      >
+                        A-
+                      </button>
+                      <input
+                        type="range"
+                        min={FONT_SCALE_MIN}
+                        max={FONT_SCALE_MAX}
+                        step={5}
+                        value={resolveFontScalePercent(draft.fontSizeScale)}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            fontSizeScale: e.target.value,
+                          }))
+                        }
+                        className="flex-1 accent-[#22c55e] cursor-pointer"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            fontSizeScale: String(
+                              Math.min(
+                                FONT_SCALE_MAX,
+                                resolveFontScalePercent(prev.fontSizeScale) + 5
+                              )
+                            ),
+                          }))
+                        }
+                        className="px-2 py-1 rounded border border-[#27272a] bg-[#121214] text-xs text-zinc-300 hover:text-white cursor-pointer"
+                      >
+                        A+
+                      </button>
+                    </div>
+                  </div>
 
-                  <Select
-                    label="Font Scale"
-                    value={draft.fontSizeScale}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        fontSizeScale: e.target.value as ReceiptFontSizeScale,
-                      }))
-                    }
-                  >
-                    <option value="sm">Compact</option>
-                    <option value="md">Standard</option>
-                    <option value="lg">Large</option>
-                  </Select>
-
-                  <Select
-                    label="Paper / Sticker Format"
-                    value={draft.paperStyle}
-                    onChange={(e) => {
-                      const paper = e.target.value as ReceiptPaperStyle;
-                      const isStickerSize =
-                        paper === 'sticker_4x6' || paper === 'sticker_3x2';
-                      setDraft((prev) => ({
-                        ...prev,
-                        paperStyle: paper,
-                        isCourierSticker: isStickerSize ? true : prev.isCourierSticker,
-                        headerBgColor:
-                          paper === 'dark_luxury' && prev.headerBgColor === '#f8fafc'
-                            ? '#121214'
-                            : paper !== 'dark_luxury' && prev.headerBgColor === '#121214'
-                            ? '#f8fafc'
-                            : prev.headerBgColor,
-                      }));
-                    }}
-                  >
-                    {(Object.entries(PAPER_FORMAT_LABELS) as Array<[ReceiptPaperStyle, string]>).map(
-                      ([value, label]) => (
-                        <option key={value} value={value}>
-                          {label}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Select
+                      label="Typography (6 Fonts)"
+                      value={draft.textStyle}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          textStyle: e.target.value as ReceiptTextStyle,
+                        }))
+                      }
+                    >
+                      {TEXT_STYLE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
                         </option>
-                      )
-                    )}
-                  </Select>
+                      ))}
+                    </Select>
+
+                    <Select
+                      label="Paper / Sticker Format"
+                      value={draft.paperStyle}
+                      onChange={(e) => {
+                        const paper = e.target.value as ReceiptPaperStyle;
+                        const isStickerSize =
+                          paper === 'sticker_4x6' ||
+                          paper === 'sticker_3x2' ||
+                          paper === 'sticker_2x3';
+                        setDraft((prev) => ({
+                          ...prev,
+                          paperStyle: paper,
+                          isCourierSticker: isStickerSize ? true : prev.isCourierSticker,
+                          headerBgColor:
+                            paper === 'dark_luxury' && prev.headerBgColor === '#f8fafc'
+                              ? '#121214'
+                              : paper !== 'dark_luxury' && prev.headerBgColor === '#121214'
+                              ? '#f8fafc'
+                              : prev.headerBgColor,
+                        }));
+                      }}
+                    >
+                      {(Object.entries(PAPER_FORMAT_LABELS) as Array<[ReceiptPaperStyle, string]>).map(
+                        ([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        )
+                      )}
+                    </Select>
+                  </div>
                 </div>
 
                 <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#09090b] border border-[#27272a] cursor-pointer">
@@ -1536,10 +2182,10 @@ export const ReceiptsPage: React.FC = () => {
                   <div className="min-w-0">
                     <p className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
                       <Tag className="w-3.5 h-3.5 text-[#4ade80]" />
-                      Shipping Box Sticker Layout (Barcode + Pathao IDs + COD)
+                      Shipping Box Sticker Layout (Code 128 Barcode + Pathao IDs + COD)
                     </p>
                     <p className="text-[11px] text-zinc-400 mt-0.5">
-                      Prints a high-contrast courier box label on 4×6", 3×2", 80mm/58mm thermal, A5, or A4.
+                      Prints a high-contrast courier label on 50×75mm (2×3&quot;), 75×50mm (3×2&quot;), 4×6&quot;, 80mm/58mm thermal, A5, or A4.
                     </p>
                   </div>
                 </label>
@@ -1651,11 +2297,22 @@ export const ReceiptsPage: React.FC = () => {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <Input
-                    label="Business Name *"
+                    label={
+                      (draft.logoType === 'uploaded' && Boolean(draft.logoDataUrl?.trim())) ||
+                      (draft.logoType === 'monogram' && Boolean(draft.logoText?.trim()))
+                        ? 'Business Name (Optional with Logo)'
+                        : 'Business Name *'
+                    }
                     maxLength={140}
                     value={draft.businessName}
                     onChange={(e) =>
                       setDraft((prev) => ({ ...prev, businessName: e.target.value }))
+                    }
+                    placeholder={
+                      (draft.logoType === 'uploaded' && Boolean(draft.logoDataUrl?.trim())) ||
+                      (draft.logoType === 'monogram' && Boolean(draft.logoText?.trim()))
+                        ? 'Leave blank to show logo only'
+                        : 'Enter business name'
                     }
                   />
                   <Input
@@ -1727,21 +2384,14 @@ export const ReceiptsPage: React.FC = () => {
               <div className="space-y-4">
                 {customers.length > 0 && (
                   <div className="p-3 bg-[#09090b] border border-[#27272a] rounded-lg space-y-1.5">
-                    <label className="block text-xs font-medium text-zinc-300">
-                      Quick Fill from Saved BD Customers
-                    </label>
-                    <select
+                    <SearchableCombobox
+                      label="Quick Fill from Saved BD Customers"
                       value={selectedCustomerId}
-                      onChange={(e) => handleSelectSavedCustomer(e.target.value)}
-                      className="w-full px-3 py-2 min-h-[42px] sm:min-h-0 text-base sm:text-xs bg-[#18181b] text-zinc-100 border border-[#27272a] rounded-lg focus:outline-none focus:border-[#22c55e]"
-                    >
-                      <option value="">Select saved customer or enter manually below...</option>
-                      {customers.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name} ({c.phone}) — {c.district}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => handleSelectSavedCustomer(val)}
+                      options={customerOptions}
+                      placeholder="Search customer by name, phone, or SL #..."
+                      searchPlaceholder="Type name, phone, or SL #..."
+                    />
                   </div>
                 )}
 
@@ -1786,80 +2436,16 @@ export const ReceiptsPage: React.FC = () => {
                   />
                 </div>
 
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-xs font-medium text-zinc-300">
-                      Issue Time (Asia/Dhaka BST)
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const { date, time } = getNowDhakaDateTime();
-                        setDraft((prev) => ({ ...prev, issueDate: date, issueTime: time }));
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] text-[#4ade80] hover:underline cursor-pointer"
-                    >
-                      <Clock className="w-3 h-3" />
-                      Set Dhaka Now
-                    </button>
-                  </div>
-                  <input
-                    value={draft.issueTime}
-                    maxLength={30}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Input
+                    label="Customer Full Name *"
+                    maxLength={140}
+                    value={draft.customerName}
                     onChange={(e) =>
-                      setDraft((prev) => ({ ...prev, issueTime: e.target.value }))
+                      setDraft((prev) => ({ ...prev, customerName: e.target.value }))
                     }
-                    placeholder="10:30 AM BST"
-                    className="w-full px-3 py-2 min-h-[42px] sm:min-h-0 text-base sm:text-sm font-mono bg-[#09090b] text-zinc-100 border border-[#27272a] rounded-lg focus:outline-none focus:border-[#22c55e]"
+                    placeholder="e.g. Tariqul Islam"
                   />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <Select
-                    label="Payment Status"
-                    value={draft.status}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        status: e.target.value as ReceiptStatus,
-                      }))
-                    }
-                  >
-                    <option value="cod">Cash on Delivery (COD)</option>
-                    <option value="paid">Paid in Full</option>
-                    <option value="partial">Partial / Advance Paid</option>
-                    <option value="unpaid">Unpaid</option>
-                  </Select>
-
-                  <Select
-                    label="Payment Method"
-                    value={draft.paymentMethod}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        paymentMethod: e.target.value as ReceiptPaymentMethod,
-                      }))
-                    }
-                  >
-                    {RECEIPT_PAYMENT_METHODS.map((pm) => (
-                      <option key={pm} value={pm}>
-                        {pm}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-
-                <Input
-                  label="Customer Full Name *"
-                  maxLength={140}
-                  value={draft.customerName}
-                  onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, customerName: e.target.value }))
-                  }
-                  placeholder="e.g. Tariqul Islam"
-                />
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <Input
                     label="BD Phone (+8801XXXXXXXXX)"
                     maxLength={40}
@@ -1870,32 +2456,53 @@ export const ReceiptsPage: React.FC = () => {
                     placeholder="+88017XXXXXXXX"
                     className="font-mono"
                   />
-                  <Input
-                    label="Customer Email"
-                    type="email"
-                    maxLength={140}
-                    value={draft.customerEmail}
-                    onChange={(e) =>
-                      setDraft((prev) => ({ ...prev, customerEmail: e.target.value }))
-                    }
-                    placeholder="optional@email.com"
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-zinc-300">
+                      Full Street Delivery Address
+                    </label>
+                    <button
+                      type="button"
+                      disabled={detectingAddress || draft.customerAddress.trim().length < 3}
+                      onClick={() => void handleAutoDetectAddress()}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[#4ade80] hover:underline disabled:opacity-40 cursor-pointer"
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>{detectingAddress ? 'Detecting...' : 'Auto-Detect Region'}</span>
+                    </button>
+                  </div>
+                  <input
+                    maxLength={240}
+                    value={draft.customerAddress}
+                    onChange={(e) => {
+                      const nextAddr = e.target.value;
+                      const parsed = parseBdAddressDetails(nextAddr);
+                      setDraft((prev) => ({
+                        ...prev,
+                        customerAddress: nextAddr,
+                        ...(parsed.district && !prev.recipientZone ? { customerDistrict: parsed.district } : {}),
+                        ...(parsed.zone && !prev.recipientZone ? { recipientZone: parsed.zone } : {}),
+                        ...(parsed.area && !prev.recipientArea ? { recipientArea: parsed.area } : {}),
+                      }));
+                    }}
+                    placeholder="House, Road, Sector / Area, District"
+                    className="w-full px-3 py-2 min-h-[42px] sm:min-h-0 text-base sm:text-sm bg-[#09090b] text-zinc-100 border border-[#27272a] rounded-lg placeholder:text-zinc-500 focus:outline-none focus:border-[#22c55e] focus:ring-1 focus:ring-[#22c55e]"
                   />
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <Select
+                  <SearchableCombobox
                     label="BD District"
                     value={draft.customerDistrict}
-                    onChange={(e) =>
-                      setDraft((prev) => ({ ...prev, customerDistrict: e.target.value }))
+                    onChange={(val) =>
+                      setDraft((prev) => ({ ...prev, customerDistrict: val || 'Dhaka' }))
                     }
-                  >
-                    {BD_DISTRICTS.map((dist) => (
-                      <option key={dist} value={dist}>
-                        {dist}
-                      </option>
-                    ))}
-                  </Select>
+                    options={districtOptions}
+                    placeholder="Search district..."
+                    searchPlaceholder="Type district..."
+                  />
 
                   <Select
                     label="Courier Partner"
@@ -1912,16 +2519,71 @@ export const ReceiptsPage: React.FC = () => {
                   </Select>
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-zinc-300">
-                    Delivery Zone (Auto-sets BD Courier Charge)
-                  </label>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {/* Manual Delivery Charge + COD + Status Right Here */}
+                <div className="p-3 bg-[#09090b] border border-[#27272a] rounded-lg space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-zinc-200">
+                      Delivery Charge (Manual) &amp; COD Payment
+                    </span>
+                    <span className="font-mono text-xs font-semibold text-[#4ade80]">
+                      Total: {formatMoney(draft.grandTotal, draft.currency)}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="space-y-1">
+                      <Input
+                        label="Delivery Charge"
+                        type="number"
+                        min={0}
+                        value={draft.deliveryCharge === 0 ? '' : draft.deliveryCharge}
+                        placeholder="0"
+                        onChange={(e) =>
+                          updateDraftWithTotals((prev) => ({
+                            ...prev,
+                            deliveryCharge: Math.max(0, Number(e.target.value) || 0),
+                          }))
+                        }
+                        className="font-mono tabular-nums"
+                      />
+                    </div>
+                    <Input
+                      label="Paid Advance"
+                      type="number"
+                      min={0}
+                      value={draft.paidAmount === 0 ? '' : draft.paidAmount}
+                      placeholder="0"
+                      onChange={(e) =>
+                        updateDraftWithTotals((prev) => ({
+                          ...prev,
+                          paidAmount: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                      className="font-mono tabular-nums"
+                    />
+                    <Select
+                      label="Payment Status"
+                      value={draft.status}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          status: e.target.value as ReceiptStatus,
+                        }))
+                      }
+                    >
+                      <option value="cod">Cash on Delivery (COD)</option>
+                      <option value="paid">Paid in Full</option>
+                      <option value="partial">Partial Paid</option>
+                      <option value="unpaid">Unpaid</option>
+                    </Select>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5">
                     {(
                       [
-                        { id: 'inside_dhaka', label: 'Inside Dhaka ৳70' },
-                        { id: 'outside_dhaka', label: 'Outside Dhaka ৳130' },
-                        { id: 'pickup', label: 'Pickup ৳0' },
+                        { id: 'inside_dhaka', label: 'Inside Dhaka' },
+                        { id: 'outside_dhaka', label: 'Outside Dhaka' },
+                        { id: 'pickup', label: 'Pickup' },
                       ] as const
                     ).map((z) => (
                       <button
@@ -1929,10 +2591,10 @@ export const ReceiptsPage: React.FC = () => {
                         type="button"
                         onClick={() => handleDeliveryZoneChange(z.id)}
                         className={cn(
-                          'px-2.5 min-h-[40px] sm:min-h-0 py-2 rounded-lg border text-xs sm:text-[11px] font-medium transition-colors cursor-pointer',
+                          'px-2 py-1.5 rounded-md border text-[11px] font-medium transition-colors cursor-pointer',
                           draft.deliveryZone === z.id
                             ? 'bg-[#22c55e]/15 border-[#22c55e] text-[#4ade80]'
-                            : 'bg-zinc-50 dark:bg-[#09090b] border-zinc-200 dark:border-[#27272a] text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-[#18181b]'
+                            : 'bg-zinc-50 dark:bg-[#121214] border-zinc-200 dark:border-[#27272a] text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
                         )}
                       >
                         {z.label}
@@ -1941,12 +2603,12 @@ export const ReceiptsPage: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Pathao & Shipping Sticker Extraction */}
+                {/* Pathao & Shipping Sticker Barcode Data */}
                 <div className="p-3 bg-[#09090b] border border-[#27272a] rounded-lg space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
                       <Truck className="w-3.5 h-3.5 text-[#4ade80]" />
-                      Pathao / Shipping Sticker Data
+                      Barcode &amp; Pathao Sticker Data
                     </div>
                     <Button
                       type="button"
@@ -1967,7 +2629,7 @@ export const ReceiptsPage: React.FC = () => {
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <Input
-                      label="Pathao Consignment ID"
+                      label="Consignment ID (Barcode) *"
                       maxLength={100}
                       value={draft.pathaoConsignmentId}
                       onChange={(e) =>
@@ -1976,7 +2638,7 @@ export const ReceiptsPage: React.FC = () => {
                           pathaoConsignmentId: e.target.value,
                         }))
                       }
-                      placeholder="e.g. DL123456"
+                      placeholder="e.g. DD1234567890"
                       className="font-mono"
                     />
                     <Input
@@ -1994,25 +2656,32 @@ export const ReceiptsPage: React.FC = () => {
                     />
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                    <Input
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <SearchableCombobox
                       label="Zone"
-                      maxLength={80}
-                      value={draft.recipientZone}
-                      onChange={(e) =>
-                        setDraft((prev) => ({ ...prev, recipientZone: e.target.value }))
+                      value={draft.recipientZone || ''}
+                      onChange={(val) =>
+                        setDraft((prev) => ({ ...prev, recipientZone: val }))
                       }
-                      placeholder="Mirpur"
+                      options={zoneOptions}
+                      allowCustom
+                      placeholder="Search or type zone..."
+                      searchPlaceholder="Type zone..."
                     />
-                    <Input
+                    <SearchableCombobox
                       label="Area"
-                      maxLength={80}
-                      value={draft.recipientArea}
-                      onChange={(e) =>
-                        setDraft((prev) => ({ ...prev, recipientArea: e.target.value }))
+                      value={draft.recipientArea || ''}
+                      onChange={(val) =>
+                        setDraft((prev) => ({ ...prev, recipientArea: val }))
                       }
-                      placeholder="Section 10"
+                      options={areaOptions}
+                      allowCustom
+                      placeholder="Search or type area..."
+                      searchPlaceholder="Type area..."
                     />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
                     <Input
                       label="Qty (pcs)"
                       type="number"
@@ -2043,14 +2712,61 @@ export const ReceiptsPage: React.FC = () => {
                   </div>
                 </div>
 
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="text-xs font-medium text-zinc-300">
+                        Issue Time (Asia/Dhaka BST)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const { date, time } = getNowDhakaDateTime();
+                          setDraft((prev) => ({ ...prev, issueDate: date, issueTime: time }));
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] text-[#4ade80] hover:underline cursor-pointer"
+                      >
+                        <Clock className="w-3 h-3" />
+                        Now
+                      </button>
+                    </div>
+                    <input
+                      value={draft.issueTime}
+                      maxLength={30}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, issueTime: e.target.value }))
+                      }
+                      placeholder="10:30 AM BST"
+                      className="w-full px-3 py-2 min-h-[42px] sm:min-h-0 text-base sm:text-sm font-mono bg-[#09090b] text-zinc-100 border border-[#27272a] rounded-lg focus:outline-none focus:border-[#22c55e]"
+                    />
+                  </div>
+                  <Select
+                    label="Payment Method"
+                    value={draft.paymentMethod}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        paymentMethod: e.target.value as ReceiptPaymentMethod,
+                      }))
+                    }
+                  >
+                    {RECEIPT_PAYMENT_METHODS.map((pm) => (
+                      <option key={pm} value={pm}>
+                        {pm}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+
                 <Input
-                  label="Full Street Delivery Address"
-                  maxLength={240}
-                  value={draft.customerAddress}
+                  label="Customer Email (Optional)"
+                  type="email"
+                  maxLength={140}
+                  value={draft.customerEmail}
                   onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, customerAddress: e.target.value }))
+                    setDraft((prev) => ({ ...prev, customerEmail: e.target.value }))
                   }
-                  placeholder="House, Road, Block / Thana"
+                  placeholder="optional@email.com"
                 />
               </div>
             )}
@@ -2195,10 +2911,11 @@ export const ReceiptsPage: React.FC = () => {
                   </Select>
 
                   <Input
-                    label="Delivery Charge"
+                    label="Delivery Charge (Manual)"
                     type="number"
                     min={0}
-                    value={draft.deliveryCharge}
+                    value={draft.deliveryCharge === 0 ? '' : draft.deliveryCharge}
+                    placeholder="0"
                     onChange={(e) =>
                       updateDraftWithTotals((prev) => ({
                         ...prev,
@@ -2293,7 +3010,8 @@ export const ReceiptsPage: React.FC = () => {
                 </span>
                 {(draft.isCourierSticker ||
                   draft.paperStyle === 'sticker_4x6' ||
-                  draft.paperStyle === 'sticker_3x2') && (
+                  draft.paperStyle === 'sticker_3x2' ||
+                  draft.paperStyle === 'sticker_2x3') && (
                   <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-[#22c55e]/15 text-[#4ade80] font-mono text-[10px] font-semibold">
                     Shipping Sticker
                   </span>

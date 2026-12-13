@@ -1022,6 +1022,26 @@ export function getCustomerNetProductRevenue(
   return totals.productSubtotal;
 }
 
+export function getCustomerEffectiveDeliveryCost(
+  customer: Pick<
+    Customer,
+    | 'items'
+    | 'productName'
+    | 'productSize'
+    | 'quantity'
+    | 'unitPrice'
+    | 'deliveryCharge'
+    | 'actualDeliveryCharge'
+    | 'amountToCollect'
+  >
+): number {
+  const rawActual = customer.actualDeliveryCharge;
+  if (rawActual !== undefined && rawActual !== null && !Number.isNaN(Number(rawActual))) {
+    return Math.max(0, Math.round(Number(rawActual) * 100) / 100);
+  }
+  return getCustomerOrderTotals(customer).deliveryCharge;
+}
+
 export function getCustomerPaidProductRevenue(
   customer: Pick<
     Customer,
@@ -1031,6 +1051,7 @@ export function getCustomerPaidProductRevenue(
     | 'quantity'
     | 'unitPrice'
     | 'deliveryCharge'
+    | 'actualDeliveryCharge'
     | 'amountToCollect'
     | 'totalSpent'
     | 'totalOrders'
@@ -1041,28 +1062,42 @@ export function getCustomerPaidProductRevenue(
 ): number {
   const normalizedStatus = normalizeCustomerOrderStatus(customer.orderStatus);
   const totals = getCustomerOrderTotals(customer);
+  const effectiveDeliveryCost = getCustomerEffectiveDeliveryCost(customer);
 
   if (normalizedStatus === 'unpaid_return' || normalizedStatus === 'no_call') {
-    return totals.deliveryCharge > 0 ? -totals.deliveryCharge : 0;
+    return effectiveDeliveryCost > 0 ? -effectiveDeliveryCost : 0;
   }
   if (normalizedStatus === 'paid_return') {
     const payment = resolveCustomerPayment(customer);
     const netAfterDelivery =
-      Math.round((payment.paidAmount - totals.deliveryCharge) * 100) / 100;
+      Math.round((payment.paidAmount - effectiveDeliveryCost) * 100) / 100;
     return Math.abs(netAfterDelivery) <= 0.001 ? 0 : netAfterDelivery;
   }
   if (isCustomerReturnedStatus(normalizedStatus)) {
     return 0;
   }
-
   const payment = resolveCustomerPayment(customer);
   if (payment.paidAmount <= 0.001) {
+    if (
+      normalizedStatus === 'paid_delivered' &&
+      customer.actualDeliveryCharge !== undefined &&
+      customer.actualDeliveryCharge !== null &&
+      effectiveDeliveryCost > 0
+    ) {
+      return -effectiveDeliveryCost;
+    }
     return 0;
   }
-  const currentOrderPaidExclDelivery = Math.max(
-    0,
-    Math.round((payment.paidAmount - totals.deliveryCharge) * 100) / 100
-  );
+
+  const rawPaidAfterDelivery = Math.round((payment.paidAmount - effectiveDeliveryCost) * 100) / 100;
+  const allowSignedFullPaid =
+    (normalizedStatus === 'paid_delivered' || payment.isFullPaid) &&
+    (customer.totalOrders || 0) <= 1;
+  const currentOrderPaidExclDelivery = allowSignedFullPaid
+    ? Math.abs(rawPaidAfterDelivery) <= 0.001
+      ? 0
+      : rawPaidAfterDelivery
+    : Math.max(0, rawPaidAfterDelivery);
 
   if ((customer.totalOrders || 0) > 1) {
     const netHistorical = getCustomerNetProductRevenue(customer);

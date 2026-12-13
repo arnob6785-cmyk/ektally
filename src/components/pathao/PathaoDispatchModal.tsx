@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Truck,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
@@ -26,21 +27,25 @@ import {
   dbService,
   PathaoAreaOption,
   PathaoCityOption,
+  PathaoPricePlanResult,
   PathaoServerStatus,
   PathaoStoreOption,
   PathaoZoneOption,
 } from '../../lib/api/db';
+import { parseBdAddressDetails } from '../../lib/bdLocations';
 import { evaluatePhoneCourierGate } from '../../lib/businessCalc';
 import { pathaoParcelSchema } from '../../lib/validators/schemas';
 import {
   BD_DISTRICTS,
   COURIER_PROVIDER_LABELS,
   formatCustomerOrderItemsSummary,
+  formatMoney,
   generateSafeId,
   getCustomerOrderTotals,
   toLocalBdPhone11,
 } from '../../lib/utils';
 import { Button, Input, Modal, Select } from '../ui';
+import { SearchableCombobox } from '../ui/SearchableCombobox';
 import { PathaoCustomerRatingCard } from './PathaoCustomerRatingCard';
 
 export interface PathaoPrefillSeed {
@@ -95,6 +100,110 @@ function findMatchingCityId(
   return partial ? partial.city_id : 0;
 }
 
+function normalizeRoutingToken(val: string): string {
+  return String(val || '')
+    .toLowerCase()
+    .replace(/['"`’‘&/.,\-_()]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitRoutingCandidates(val?: string | null): string[] {
+  if (!val) return [];
+  const full = normalizeRoutingToken(val);
+  const parts = String(val)
+    .split(/[&/,]+/)
+    .map((p) => normalizeRoutingToken(p))
+    .filter((p) => p.length >= 2);
+  return Array.from(new Set([full, ...parts].filter((p) => p.length >= 2)));
+}
+
+function containsRoutingPhrase(haystackNorm: string, needleNorm: string): boolean {
+  if (!haystackNorm || !needleNorm || needleNorm.length < 2) return false;
+  const escaped = needleNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|\\s)${escaped}(?:$|\\s)`, 'i').test(haystackNorm);
+}
+
+interface PendingRouteHint {
+  zoneId?: number;
+  areaId?: number;
+  zoneName?: string;
+  areaName?: string;
+}
+
+function matchZoneFromList(
+  zoneList: PathaoZoneOption[],
+  pending: PendingRouteHint | null,
+  fallbackAddress: string
+): PathaoZoneOption | undefined {
+  if (zoneList.length === 0) return undefined;
+  if (pending?.zoneId && pending.zoneId > 0) {
+    const byId = zoneList.find((z) => z.zone_id === pending.zoneId);
+    if (byId) return byId;
+  }
+
+  const zoneCands = [
+    ...splitRoutingCandidates(pending?.zoneName),
+    ...splitRoutingCandidates(pending?.areaName),
+  ];
+  for (const cand of zoneCands) {
+    const exact = zoneList.find((z) => normalizeRoutingToken(z.zone_name) === cand);
+    if (exact) return exact;
+  }
+  for (const cand of zoneCands) {
+    const partial = zoneList.find((z) => {
+      const zn = normalizeRoutingToken(z.zone_name);
+      return zn.includes(cand) || cand.includes(zn);
+    });
+    if (partial) return partial;
+  }
+
+  const addrNorm = normalizeRoutingToken(fallbackAddress);
+  if (addrNorm) {
+    const sorted = [...zoneList].sort((a, b) => b.zone_name.length - a.zone_name.length);
+    for (const z of sorted) {
+      const zn = normalizeRoutingToken(z.zone_name);
+      if (containsRoutingPhrase(addrNorm, zn)) return z;
+    }
+  }
+  return undefined;
+}
+
+function matchAreaFromList(
+  areaList: PathaoAreaOption[],
+  pending: PendingRouteHint | null,
+  fallbackAddress: string
+): PathaoAreaOption | undefined {
+  if (areaList.length === 0) return undefined;
+  if (pending?.areaId && pending.areaId > 0) {
+    const byId = areaList.find((a) => a.area_id === pending.areaId);
+    if (byId) return byId;
+  }
+
+  const areaCands = splitRoutingCandidates(pending?.areaName);
+  for (const cand of areaCands) {
+    const exact = areaList.find((a) => normalizeRoutingToken(a.area_name) === cand);
+    if (exact) return exact;
+  }
+  for (const cand of areaCands) {
+    const partial = areaList.find((a) => {
+      const an = normalizeRoutingToken(a.area_name);
+      return an.includes(cand) || cand.includes(an);
+    });
+    if (partial) return partial;
+  }
+
+  const addrNorm = normalizeRoutingToken(fallbackAddress);
+  if (addrNorm) {
+    const sorted = [...areaList].sort((a, b) => b.area_name.length - a.area_name.length);
+    for (const a of sorted) {
+      const an = normalizeRoutingToken(a.area_name);
+      if (containsRoutingPhrase(addrNorm, an)) return a;
+    }
+  }
+  return undefined;
+}
+
 export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
   open,
   user,
@@ -147,6 +256,10 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
   const [itemQuantity, setItemQuantity] = useState('1');
   const [itemWeight, setItemWeight] = useState('0.5');
   const [amountToCollect, setAmountToCollect] = useState('0');
+  const [customerDeliveryCharge, setCustomerDeliveryCharge] = useState('');
+  const [actualDeliveryCost, setActualDeliveryCost] = useState('');
+  const [pricePlanQuote, setPricePlanQuote] = useState<PathaoPricePlanResult | null>(null);
+  const [pricePlanLoading, setPricePlanLoading] = useState(false);
   const [itemDescription, setItemDescription] = useState('');
   const [specialInstruction, setSpecialInstruction] = useState('');
 
@@ -155,6 +268,18 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
   const [checkingPhone, setCheckingPhone] = useState(false);
   const [phoneCheck, setPhoneCheck] = useState<PhoneFraudCheckResult | null>(null);
   const [fraudGateWarning, setFraudGateWarning] = useState<PhoneFraudCheckResult | null>(null);
+  const [addressDetectNote, setAddressDetectNote] = useState<string | null>(null);
+
+  const pendingDetectedRouteRef = useRef<PendingRouteHint | null>(null);
+  const [detectingAddress, setDetectingAddress] = useState(false);
+  const routingTouchedRef = useRef(false);
+  const autoDetectRanForOpenRef = useRef(false);
+  const actualCostEditedManuallyRef = useRef(false);
+  const customerDeliveryEditedManuallyRef = useRef(false);
+  const baseCollectWithoutDeliveryRef = useRef(0);
+  const addressDebounceRef = useRef<number | null>(null);
+  const detectSeqRef = useRef(0);
+  const pricePlanSeqRef = useRef(0);
 
   const selectedIntegration = useMemo(
     () => activeIntegrations.find((i) => i.id === selectedIntegrationId) || null,
@@ -172,6 +297,11 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
     setSubmitting(null);
     setPhoneCheck(null);
     setFraudGateWarning(null);
+    setPricePlanQuote(null);
+    setPricePlanLoading(false);
+    setAddressDetectNote(null);
+    routingTouchedRef.current = Boolean(editingParcel?.zoneId);
+    autoDetectRanForOpenRef.current = false;
 
     const preferredIntegration =
       (editingParcel?.courierIntegrationId &&
@@ -183,6 +313,7 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
     setSelectedIntegrationId(preferredIntegration?.id || '');
 
     if (editingParcel) {
+      pendingDetectedRouteRef.current = null;
       setStoreId(String(editingParcel.storeId || preferredIntegration?.storeId || 0));
       setCityId(String(editingParcel.cityId || 0));
       setZoneId(String(editingParcel.zoneId || 0));
@@ -196,25 +327,44 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       setItemType(editingParcel.itemType === 1 ? 1 : 2);
       setItemQuantity(String(editingParcel.itemQuantity || 1));
       setItemWeight(String(editingParcel.itemWeight || 0.5));
-      setAmountToCollect(String(Math.round(editingParcel.amountToCollect || 0)));
+      const parcelCod = Math.round(editingParcel.amountToCollect || 0);
+      setAmountToCollect(String(parcelCod));
+      const initialFee = Math.max(0, Number(editingParcel.deliveryFee) || 0);
+      setCustomerDeliveryCharge('');
+      setActualDeliveryCost(initialFee > 0 ? String(initialFee) : '');
+      actualCostEditedManuallyRef.current = initialFee > 0;
+      customerDeliveryEditedManuallyRef.current = false;
+      baseCollectWithoutDeliveryRef.current = parcelCod;
       setItemDescription(editingParcel.itemDescription || '');
       setSpecialInstruction(editingParcel.specialInstruction || '');
     } else if (customer) {
       const totals = getCustomerOrderTotals(customer);
       const qty = Math.max(1, Math.round(totals.totalQuantity || customer.quantity || 1));
+      const paidAmt = Math.max(0, Number(customer.paidAmount) || 0);
       const computedTotal =
         totals.orderTotal > 0
-          ? Math.max(0, Math.round(totals.orderTotal - Math.max(0, Number(customer.paidAmount) || 0)))
+          ? Math.max(0, Math.round(totals.orderTotal - paidAmt))
           : Math.round(customer.totalSpent || 0);
+      const custDelivery = Math.max(0, Number(customer.deliveryCharge) || 0);
+      baseCollectWithoutDeliveryRef.current = Math.max(0, computedTotal - custDelivery);
+
       const composedAddress = [
         customer.address?.trim(),
         customer.area?.trim(),
         customer.zone?.trim(),
         customer.district?.trim(),
       ]
-        .filter(Boolean)
+        .filter((part, idx, arr) => Boolean(part) && arr.indexOf(part) === idx)
         .join(', ');
       const composedDesc = formatCustomerOrderItemsSummary(customer).slice(0, 300);
+
+      pendingDetectedRouteRef.current =
+        customer.zone || customer.area
+          ? {
+              zoneName: customer.zone || undefined,
+              areaName: customer.area || undefined,
+            }
+          : null;
 
       setStoreId(String(preferredIntegration?.storeId || 0));
       setCityId('0');
@@ -234,9 +384,20 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
         customer.itemWeight && customer.itemWeight > 0 ? String(customer.itemWeight) : '0.5'
       );
       setAmountToCollect(String(Math.max(0, computedTotal)));
+      setCustomerDeliveryCharge(String(custDelivery));
+      const hasExistingActual =
+        customer.actualDeliveryCharge !== undefined &&
+        customer.actualDeliveryCharge !== null &&
+        !Number.isNaN(Number(customer.actualDeliveryCharge));
+      setActualDeliveryCost(hasExistingActual ? String(customer.actualDeliveryCharge) : '');
+      actualCostEditedManuallyRef.current = hasExistingActual;
+      customerDeliveryEditedManuallyRef.current = custDelivery > 0;
       setItemDescription(composedDesc);
       setSpecialInstruction((customer.notes || '').slice(0, 300));
     } else if (prefillParcelSeed) {
+      pendingDetectedRouteRef.current = null;
+      const seedCod = Math.max(0, Math.round(prefillParcelSeed.amountToCollect || 0));
+      baseCollectWithoutDeliveryRef.current = seedCod;
       setStoreId(String(preferredIntegration?.storeId || 0));
       setCityId('0');
       setZoneId('0');
@@ -258,12 +419,16 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
             : 0.5
         )
       );
-      setAmountToCollect(
-        String(Math.max(0, Math.round(prefillParcelSeed.amountToCollect || 0)))
-      );
+      setAmountToCollect(String(seedCod));
+      setCustomerDeliveryCharge('');
+      setActualDeliveryCost('');
+      actualCostEditedManuallyRef.current = false;
+      customerDeliveryEditedManuallyRef.current = false;
       setItemDescription((prefillParcelSeed.itemDescription || '').slice(0, 300));
       setSpecialInstruction('');
     } else {
+      pendingDetectedRouteRef.current = null;
+      baseCollectWithoutDeliveryRef.current = 0;
       setStoreId(String(preferredIntegration?.storeId || 0));
       setCityId('0');
       setZoneId('0');
@@ -278,6 +443,10 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       setItemQuantity('1');
       setItemWeight('0.5');
       setAmountToCollect('0');
+      setCustomerDeliveryCharge('');
+      setActualDeliveryCost('');
+      actualCostEditedManuallyRef.current = false;
+      customerDeliveryEditedManuallyRef.current = false;
       setItemDescription('');
       setSpecialInstruction('');
     }
@@ -402,7 +571,17 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
         integrationId: selectedIntegrationId || undefined,
       })
       .then((zoneList) => {
-        if (active) setZones(zoneList);
+        if (!active) return;
+        setZones(zoneList);
+        const pending = pendingDetectedRouteRef.current;
+        if (pending) {
+          const matchedZone = matchZoneFromList(zoneList, pending, recipientAddress);
+          if (matchedZone) {
+            setZoneId(String(matchedZone.zone_id));
+            pending.zoneId = undefined;
+            pending.zoneName = undefined;
+          }
+        }
       })
       .catch(() => {
         if (active) setZones([]);
@@ -437,7 +616,16 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
         integrationId: selectedIntegrationId || undefined,
       })
       .then((areaList) => {
-        if (active) setAreas(areaList);
+        if (!active) return;
+        setAreas(areaList);
+        const pending = pendingDetectedRouteRef.current;
+        if (pending) {
+          const matchedArea = matchAreaFromList(areaList, pending, recipientAddress);
+          if (matchedArea) {
+            setAreaId(String(matchedArea.area_id));
+          }
+          pendingDetectedRouteRef.current = null;
+        }
       })
       .catch(() => {
         if (active) setAreas([]);
@@ -450,6 +638,108 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
     activeProvider,
     zoneId,
     serverStatus?.configured,
+    selectedIntegrationId,
+    targetBusinessId,
+    user.uid,
+    user.email,
+  ]);
+
+  // Auto-run Pathao address detection on modal open when zone is not yet resolved
+  useEffect(() => {
+    if (
+      !open ||
+      editingParcel ||
+      activeProvider !== 'pathao' ||
+      !serverStatus?.configured ||
+      cities.length === 0 ||
+      autoDetectRanForOpenRef.current
+    ) {
+      return;
+    }
+    if (recipientAddress.trim().length < 3) return;
+    if (Number(zoneId) > 0 && Number(areaId) > 0) return;
+
+    autoDetectRanForOpenRef.current = true;
+    void handleDetectRoutingFromAddress(false);
+  }, [open, editingParcel, activeProvider, serverStatus?.configured, cities.length]);
+
+  // Auto-fetch Pathao delivery cost quote whenever Store / City / Zone / Weight / COD changes
+  useEffect(() => {
+    if (
+      !open ||
+      activeProvider !== 'pathao' ||
+      !serverStatus?.configured ||
+      Number(cityId) <= 0 ||
+      Number(zoneId) <= 0
+    ) {
+      setPricePlanQuote(null);
+      return;
+    }
+
+    const numericStore = Number(storeId) || serverStatus.defaultStoreId || 0;
+    const seq = ++pricePlanSeqRef.current;
+    const timer = window.setTimeout(() => {
+      setPricePlanLoading(true);
+      dbService
+        .fetchPathaoPricePlan(
+          {
+            storeId: numericStore > 0 ? numericStore : undefined,
+            cityId: Number(cityId),
+            zoneId: Number(zoneId),
+            itemType,
+            deliveryType,
+            itemWeight: Math.max(0.1, Number(itemWeight) || 0.5),
+            amountToCollect: Math.max(0, Number(amountToCollect) || 0),
+          },
+          {
+            userId: user.uid,
+            userEmail: user.email,
+            businessId: targetBusinessId,
+            integrationId: selectedIntegrationId || undefined,
+          }
+        )
+        .then((quote) => {
+          if (seq !== pricePlanSeqRef.current) return;
+          setPricePlanQuote(quote);
+          if (!actualCostEditedManuallyRef.current && quote.totalFee > 0) {
+            setActualDeliveryCost(String(quote.totalFee));
+          }
+          if (
+            !customer &&
+            !customerDeliveryEditedManuallyRef.current &&
+            (!customerDeliveryCharge || customerDeliveryCharge === '0') &&
+            quote.price > 0
+          ) {
+            setCustomerDeliveryCharge(String(quote.price));
+          }
+        })
+        .catch(() => {
+          if (seq === pricePlanSeqRef.current) {
+            setPricePlanQuote(null);
+          }
+        })
+        .finally(() => {
+          if (seq === pricePlanSeqRef.current) {
+            setPricePlanLoading(false);
+          }
+        });
+    }, 260);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    open,
+    activeProvider,
+    serverStatus?.configured,
+    serverStatus?.defaultStoreId,
+    storeId,
+    cityId,
+    zoneId,
+    itemType,
+    deliveryType,
+    itemWeight,
+    amountToCollect,
     selectedIntegrationId,
     targetBusinessId,
     user.uid,
@@ -516,6 +806,15 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       return;
     }
 
+    if (
+      dispatchMode === 'api' &&
+      activeProvider === 'pathao' &&
+      (parsed.data.cityId <= 0 || parsed.data.zoneId <= 0)
+    ) {
+      setErrorMsg('Select or auto-detect a Pathao City & Zone before sending live.');
+      return;
+    }
+
     if (dispatchMode === 'api' && !bypassFraudGate) {
       try {
         setCheckingPhone(true);
@@ -541,6 +840,19 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
       }
     }
 
+    const resolvedActualFee =
+      actualDeliveryCost.trim() !== ''
+        ? Math.max(0, Math.round((Number(actualDeliveryCost) || 0) * 100) / 100)
+        : pricePlanQuote?.totalFee && pricePlanQuote.totalFee > 0
+        ? pricePlanQuote.totalFee
+        : 0;
+    const resolvedCustomerDelivery =
+      customerDeliveryCharge.trim() !== ''
+        ? Math.max(0, Math.round((Number(customerDeliveryCharge) || 0) * 100) / 100)
+        : undefined;
+    const matchedZoneName = zones.find((z) => z.zone_id === Number(zoneId))?.zone_name;
+    const matchedAreaName = areas.find((a) => a.area_id === Number(areaId))?.area_name;
+
     setFraudGateWarning(null);
     setSubmitting(dispatchMode);
     try {
@@ -550,6 +862,21 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
         existing: editingParcel || undefined,
         courierIntegrationId: selectedIntegrationId,
         courierProvider: activeProvider,
+        estimatedDeliveryFee: resolvedActualFee,
+        customerSync: customer?.id
+          ? {
+              ...(resolvedActualFee > 0 ? { actualDeliveryCharge: resolvedActualFee } : {}),
+              ...(resolvedCustomerDelivery !== undefined
+                ? {
+                    deliveryCharge: resolvedCustomerDelivery,
+                    amountToCollect: parsed.data.amountToCollect,
+                  }
+                : {}),
+              ...(recipientDistrict ? { district: recipientDistrict } : {}),
+              ...(matchedZoneName ? { zone: matchedZoneName } : {}),
+              ...(matchedAreaName ? { area: matchedAreaName } : {}),
+            }
+          : undefined,
       });
       onSuccess?.({ ...result, mode: dispatchMode });
       onClose();
@@ -571,6 +898,144 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
   const isDistrictInList = BD_DISTRICTS.includes(
     recipientDistrict as (typeof BD_DISTRICTS)[number]
   );
+
+  const districtOptions = useMemo(() => {
+    const base = BD_DISTRICTS.map((d) => ({ value: d, label: d }));
+    if (recipientDistrict && !isDistrictInList) {
+      return [{ value: recipientDistrict, label: recipientDistrict }, ...base];
+    }
+    return base;
+  }, [recipientDistrict, isDistrictInList]);
+
+  const cityOptions = useMemo(
+    () => [
+      { value: '0', label: 'Auto / Select City...' },
+      ...cities.map((c) => ({ value: String(c.city_id), label: c.city_name })),
+    ],
+    [cities]
+  );
+
+  const zoneOptions = useMemo(
+    () => [
+      {
+        value: '0',
+        label: zones.length > 0 ? 'Select Zone...' : 'Pick City first',
+      },
+      ...zones.map((z) => ({ value: String(z.zone_id), label: z.zone_name })),
+    ],
+    [zones]
+  );
+
+  const areaOptions = useMemo(
+    () => [
+      {
+        value: '0',
+        label: areas.length > 0 ? 'Optional Area...' : 'Pick Zone first',
+      },
+      ...areas.map((a) => ({ value: String(a.area_id), label: a.area_name })),
+    ],
+    [areas]
+  );
+
+  const handleDetectRoutingFromAddress = async (
+    forceOverwrite = true,
+    overrideAddress?: string
+  ) => {
+    const cleaned = (overrideAddress !== undefined ? overrideAddress : recipientAddress).trim();
+    if (cleaned.length < 3) return;
+    if (!forceOverwrite && routingTouchedRef.current && Number(zoneId) > 0) return;
+
+    const seq = ++detectSeqRef.current;
+    setDetectingAddress(true);
+    try {
+      const local = parseBdAddressDetails(cleaned);
+      const remote = await dbService
+        .parseAddressLocation(cleaned, {
+          userId: user.uid,
+          userEmail: user.email,
+          businessId: targetBusinessId,
+          integrationId: selectedIntegrationId || undefined,
+        })
+        .catch(() => null);
+
+      if (seq !== detectSeqRef.current) return;
+
+      const finalDistrict = remote?.district || local.district;
+      const finalZoneName = remote?.zone || local.zone;
+      const finalAreaName = remote?.area || local.area;
+
+      if (finalDistrict) {
+        setRecipientDistrict(finalDistrict);
+      }
+
+      const routeHint: PendingRouteHint = {
+        zoneId: remote?.zoneId || undefined,
+        areaId: remote?.areaId || undefined,
+        zoneName: finalZoneName || undefined,
+        areaName: finalAreaName || undefined,
+      };
+      pendingDetectedRouteRef.current = routeHint;
+
+      let targetCityId = remote?.cityId && remote.cityId > 0 ? remote.cityId : 0;
+      if (!targetCityId && finalDistrict && cities.length > 0) {
+        targetCityId = findMatchingCityId(finalDistrict, cities);
+      }
+
+      if (targetCityId > 0) {
+        if (String(targetCityId) === cityId && zones.length > 0) {
+          const mz = matchZoneFromList(zones, routeHint, cleaned);
+          if (mz) {
+            routeHint.zoneId = undefined;
+            routeHint.zoneName = undefined;
+            if (String(mz.zone_id) === zoneId) {
+              if (areas.length > 0) {
+                const ma = matchAreaFromList(areas, routeHint, cleaned);
+                if (ma) setAreaId(String(ma.area_id));
+                pendingDetectedRouteRef.current = null;
+              }
+            } else {
+              setZoneId(String(mz.zone_id));
+              setAreaId('0');
+            }
+          }
+        } else {
+          setCityId(String(targetCityId));
+          setZoneId('0');
+          setAreaId('0');
+        }
+      }
+
+      const noteParts = [finalDistrict, finalZoneName, finalAreaName].filter(Boolean);
+      if (noteParts.length > 0) {
+        setAddressDetectNote(
+          `${remote?.source === 'pathao' ? 'Detected via Pathao' : 'Detected'}: ${noteParts.join(' → ')}`
+        );
+      } else if (forceOverwrite) {
+        setAddressDetectNote('Could not auto-match zone from this address—please search manually.');
+      }
+    } finally {
+      if (seq === detectSeqRef.current) {
+        setDetectingAddress(false);
+      }
+    }
+  };
+
+  const handleCustomerDeliveryChange = (val: string) => {
+    customerDeliveryEditedManuallyRef.current = true;
+    setCustomerDeliveryCharge(val);
+    const nextDel = Math.max(0, Number(val) || 0);
+    if (customer || prefillParcelSeed) {
+      const nextCod = Math.max(0, Math.round(baseCollectWithoutDeliveryRef.current + nextDel));
+      setAmountToCollect(String(nextCod));
+    }
+  };
+
+  const handleAmountToCollectEdit = (val: string) => {
+    setAmountToCollect(val);
+    const nextCod = Math.max(0, Number(val) || 0);
+    const currentDel = Math.max(0, Number(customerDeliveryCharge) || 0);
+    baseCollectWithoutDeliveryRef.current = Math.max(0, nextCod - currentDel);
+  };
 
   return (
     <Modal
@@ -781,20 +1246,14 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
             </div>
           )}
 
-          <Select
+          <SearchableCombobox
             label={t.pathao.districtLabel}
             value={recipientDistrict}
-            onChange={(e) => setRecipientDistrict(e.target.value)}
-          >
-            {recipientDistrict && !isDistrictInList && (
-              <option value={recipientDistrict}>{recipientDistrict}</option>
-            )}
-            {BD_DISTRICTS.map((d) => (
-              <option key={d} value={d}>
-                {d}
-              </option>
-            ))}
-          </Select>
+            onChange={(val) => setRecipientDistrict(val || 'Dhaka')}
+            options={districtOptions}
+            placeholder="Search district..."
+            searchPlaceholder="Type district name..."
+          />
 
           <Input
             label={t.pathao.codAmountLabel}
@@ -802,87 +1261,215 @@ export const PathaoDispatchModal: React.FC<PathaoDispatchModalProps> = ({
             min="0"
             step="1"
             value={amountToCollect}
-            onChange={(e) => setAmountToCollect(e.target.value)}
+            onChange={(e) => handleAmountToCollectEdit(e.target.value)}
             className="font-mono"
           />
+        </div>
+
+        {/* Dual Delivery Charges: Customer Billed Delivery vs Actual Pathao Courier Cost */}
+        <div className="rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1.5">
+              <Truck className="w-3.5 h-3.5 text-emerald-600 dark:text-[#4ade80]" />
+              <span>Delivery Fee Breakdown &amp; Revenue Deduction</span>
+            </span>
+            {pricePlanLoading ? (
+              <span className="text-[11px] text-zinc-500">Fetching Pathao rate...</span>
+            ) : pricePlanQuote && pricePlanQuote.totalFee > 0 ? (
+              <span className="text-[11px] font-mono text-emerald-700 dark:text-[#4ade80]">
+                Pathao Quote: {formatMoney(pricePlanQuote.price, 'BDT')} +{' '}
+                {formatMoney(pricePlanQuote.codFee, 'BDT')} COD ={' '}
+                <strong>{formatMoney(pricePlanQuote.totalFee, 'BDT')}</strong>
+              </span>
+            ) : null}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Input
+                label="Delivery Taken from Customer (৳)"
+                type="number"
+                min="0"
+                step="1"
+                value={customerDeliveryCharge}
+                onChange={(e) => handleCustomerDeliveryChange(e.target.value)}
+                placeholder="e.g. 80"
+                className="font-mono"
+              />
+              {pricePlanQuote && pricePlanQuote.totalFee > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleCustomerDeliveryChange(String(pricePlanQuote.price))}
+                  className="text-[11px] font-medium text-emerald-700 dark:text-[#4ade80] hover:underline cursor-pointer"
+                >
+                  Match Pathao Base Rate ({formatMoney(pricePlanQuote.price, 'BDT')})
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <Input
+                label="Actual Pathao Cost (Deducted from Revenue)"
+                type="number"
+                min="0"
+                step="0.01"
+                value={actualDeliveryCost}
+                onChange={(e) => {
+                  actualCostEditedManuallyRef.current = true;
+                  setActualDeliveryCost(e.target.value);
+                }}
+                placeholder="Auto from Pathao rate"
+                className="font-mono"
+              />
+              {pricePlanQuote && pricePlanQuote.totalFee > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    actualCostEditedManuallyRef.current = false;
+                    setActualDeliveryCost(String(pricePlanQuote.totalFee));
+                  }}
+                  className="text-[11px] font-medium text-emerald-700 dark:text-[#4ade80] hover:underline cursor-pointer"
+                >
+                  Use Pathao Quote Total ({formatMoney(pricePlanQuote.totalFee, 'BDT')})
+                </button>
+              )}
+            </div>
+          </div>
+
+          {(customerDeliveryCharge !== '' || actualDeliveryCost !== '') && (
+            <div className="pt-1.5 border-t border-zinc-200 dark:border-[#27272a] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="text-zinc-500 dark:text-zinc-400">
+                Customer delivery adjusts COD total; Actual Pathao cost is deducted from revenue.
+              </span>
+              {(() => {
+                const cDel = Math.max(0, Number(customerDeliveryCharge) || 0);
+                const pCost =
+                  actualDeliveryCost !== ''
+                    ? Math.max(0, Number(actualDeliveryCost) || 0)
+                    : pricePlanQuote?.totalFee || 0;
+                const delta = Math.round((cDel - pCost) * 100) / 100;
+                if (pCost <= 0 && cDel <= 0) return null;
+                return (
+                  <span
+                    className={`font-mono font-semibold ${
+                      delta > 0.001
+                        ? 'text-emerald-700 dark:text-[#4ade80]'
+                        : delta < -0.001
+                        ? 'text-red-600 dark:text-red-400'
+                        : 'text-zinc-600 dark:text-zinc-300'
+                    }`}
+                  >
+                    {delta > 0.001
+                      ? `+${formatMoney(delta, 'BDT')} added to revenue`
+                      : delta < -0.001
+                      ? `-${formatMoney(Math.abs(delta), 'BDT')} deducted from revenue`
+                      : 'Delivery cost balanced (৳0 net diff)'}
+                  </span>
+                );
+              })()}
+            </div>
+          )}
         </div>
 
         {/* Pathao Live City -> Zone -> Area Selector (optional precision routing) */}
         {activeProvider === 'pathao' && serverStatus?.configured && cities.length > 0 && (
           <div className="rounded-xl bg-zinc-50 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] p-3.5 space-y-2.5">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-[#4ade80]">
-              <MapPin className="w-3.5 h-3.5" />
-              <span>Pathao Delivery Routing (City → Zone → Area)</span>
+            <div className="flex items-center justify-between gap-2 text-xs font-medium text-emerald-700 dark:text-[#4ade80]">
+              <span className="inline-flex items-center gap-1.5">
+                <MapPin className="w-3.5 h-3.5" />
+                <span>Pathao Delivery Routing (City → Zone → Area)</span>
+              </span>
               {locationLoading && (
-                <span className="text-[11px] text-zinc-500 ml-auto">Loading...</span>
+                <span className="text-[11px] text-zinc-500">Loading...</span>
               )}
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <Select
+              <SearchableCombobox
                 label="Pathao City"
                 value={cityId}
-                onChange={(e) => {
-                  setCityId(e.target.value);
+                onChange={(val) => {
+                  routingTouchedRef.current = true;
+                  setCityId(val || '0');
                   setZoneId('0');
                   setAreaId('0');
                 }}
-              >
-                <option value="0">Auto / Select City...</option>
-                {cities.map((c) => (
-                  <option key={c.city_id} value={c.city_id}>
-                    {c.city_name}
-                  </option>
-                ))}
-              </Select>
-              <Select
-                label="Pathao Zone"
+                options={cityOptions}
+                searchPlaceholder="Search city..."
+              />
+              <SearchableCombobox
+                label="Pathao Zone *"
                 value={zoneId}
                 disabled={zones.length === 0}
-                onChange={(e) => {
-                  setZoneId(e.target.value);
+                onChange={(val) => {
+                  routingTouchedRef.current = true;
+                  setZoneId(val || '0');
                   setAreaId('0');
                 }}
-              >
-                <option value="0">
-                  {zones.length > 0 ? 'Select Zone...' : 'Pick City first'}
-                </option>
-                {zones.map((z) => (
-                  <option key={z.zone_id} value={z.zone_id}>
-                    {z.zone_name}
-                  </option>
-                ))}
-              </Select>
-              <Select
+                options={zoneOptions}
+                searchPlaceholder="Search zone..."
+              />
+              <SearchableCombobox
                 label="Pathao Area"
                 value={areaId}
                 disabled={areas.length === 0}
-                onChange={(e) => setAreaId(e.target.value)}
-              >
-                <option value="0">
-                  {areas.length > 0 ? 'Optional Area...' : 'Pick Zone first'}
-                </option>
-                {areas.map((a) => (
-                  <option key={a.area_id} value={a.area_id}>
-                    {a.area_name}
-                  </option>
-                ))}
-              </Select>
+                onChange={(val) => {
+                  routingTouchedRef.current = true;
+                  setAreaId(val || '0');
+                }}
+                options={areaOptions}
+                searchPlaceholder="Search area..."
+              />
             </div>
           </div>
         )}
 
         <div className="space-y-1.5">
-          <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
-            {t.pathao.addressLabel}
-          </label>
+          <div className="flex items-center justify-between gap-2">
+            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+              {t.pathao.addressLabel}
+            </label>
+            <button
+              type="button"
+              disabled={detectingAddress || recipientAddress.trim().length < 3}
+              onClick={() => void handleDetectRoutingFromAddress(true)}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-[#4ade80] hover:underline disabled:opacity-40 cursor-pointer"
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>{detectingAddress ? 'Detecting...' : 'Detect City & Zone'}</span>
+            </button>
+          </div>
           <textarea
             rows={2}
             maxLength={300}
             value={recipientAddress}
-            onChange={(e) => setRecipientAddress(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setRecipientAddress(nextVal);
+              setAddressDetectNote(null);
+              if (addressDebounceRef.current) {
+                window.clearTimeout(addressDebounceRef.current);
+              }
+              if (nextVal.trim().length >= 6 && (!routingTouchedRef.current || Number(zoneId) <= 0)) {
+                addressDebounceRef.current = window.setTimeout(() => {
+                  void handleDetectRoutingFromAddress(false, nextVal);
+                }, 600);
+              }
+            }}
+            onBlur={() => {
+              if (addressDebounceRef.current) {
+                window.clearTimeout(addressDebounceRef.current);
+                addressDebounceRef.current = null;
+              }
+              if (recipientAddress.trim().length >= 6 && Number(zoneId) <= 0) {
+                void handleDetectRoutingFromAddress(false);
+              }
+            }}
             placeholder="House 12, Road 4, Block B, Mirpur 10, Dhaka"
             className="w-full px-3 py-2 text-base sm:text-sm bg-white dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-[#27272a] rounded-lg placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#22c55e] focus:ring-1 focus:ring-[#22c55e]"
           />
+          {addressDetectNote && (
+            <p className="text-[11px] text-emerald-700 dark:text-[#4ade80]">{addressDetectNote}</p>
+          )}
           <p className="text-[11px] text-zinc-500 dark:text-zinc-400">{t.pathao.addressHint}</p>
         </div>
 
